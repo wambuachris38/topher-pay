@@ -5,25 +5,26 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.Executors
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -31,102 +32,127 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    TopherPayApp()
+                    TopherPayAuthScreen()
                 }
             }
         }
     }
 }
 
+private val authExecutor = Executors.newSingleThreadExecutor()
+
+private fun supabaseAuth(email: String, password: String, signUp: Boolean, callback: (String) -> Unit) {
+    authExecutor.execute {
+        try {
+            val baseUrl = BuildConfig.SUPABASE_URL.trim().trimEnd('/')
+            val publishableKey = BuildConfig.SUPABASE_PUBLISHABLE_KEY.trim()
+            if (!baseUrl.startsWith("https://") || publishableKey.isBlank()) {
+                callback("App configuration is incomplete. Add the Supabase Project URL and Publishable key to app/build.gradle.kts.")
+                return@execute
+            }
+
+            val endpoint = if (signUp) "$baseUrl/auth/v1/signup" else "$baseUrl/auth/v1/token?grant_type=password"
+            val connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 15000
+                readTimeout = 15000
+                doOutput = true
+                setRequestProperty("apikey", publishableKey)
+                setRequestProperty("Content-Type", "application/json")
+            }
+            val body = JSONObject().put("email", email).put("password", password).toString()
+            connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            val code = connection.responseCode
+            val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+            val response = stream.bufferedReader().use { it.readText() }
+            connection.disconnect()
+
+            val json = JSONObject(response)
+            val message = when {
+                code !in 200..299 -> json.optString("msg",
+                    json.optJSONObject("error")?.optString("message")
+                        ?: json.optString("message", "Authentication failed. Check your details and try again."))
+                signUp && json.optString("access_token").isBlank() ->
+                    "Registration submitted. Check your email to confirm your account, then sign in."
+                signUp -> "Account created. You can now sign in."
+                else -> "Signed in successfully. Your account is authenticated."
+            }
+            callback(message)
+        } catch (e: Exception) {
+            callback("Could not connect to Supabase. Check your internet connection and app configuration.")
+        }
+    }
+}
+
 @Composable
-fun TopherPayApp() {
-    var role by remember { mutableStateOf<String?>(null) }
-    var merchantApproved by remember { mutableStateOf(false) }
-    var amount by remember { mutableStateOf("") }
-    var phone by remember { mutableStateOf("") }
-    var note by remember { mutableStateOf("") }
-    var message by remember { mutableStateOf("") }
+fun TopherPayAuthScreen() {
+    var isSignUp by remember { mutableStateOf(false) }
+    var email by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var message by remember { mutableStateOf("Sign in or create your Topher Pay account.") }
+    var busy by remember { mutableStateOf(false) }
 
     Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        modifier = Modifier.fillMaxSize().padding(24.dp),
+        verticalArrangement = Arrangement.Center
     ) {
-        Text("Topher Pay", style = MaterialTheme.typography.headlineLarge,
-            fontWeight = FontWeight.Bold)
-        Text("Simple payment requests for your business.")
-
-        if (role == null) {
-            Text("Choose how you want to use Topher Pay",
-                style = MaterialTheme.typography.titleMedium)
-            Button(onClick = { role = "Merchant" }, modifier = Modifier.fillMaxWidth()) {
-                Text("I am a merchant")
-            }
-            Button(onClick = { role = "Customer" }, modifier = Modifier.fillMaxWidth()) {
-                Text("I am a customer")
-            }
-        } else {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Account: $role", fontWeight = FontWeight.SemiBold)
-                Button(onClick = { role = null; message = "" }) { Text("Switch") }
-            }
-
-            if (role == "Merchant") {
-                Card(colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.secondaryContainer
-                )) {
-                    Column(Modifier.padding(16.dp)) {
-                        Text("Merchant verification")
-                        Text(if (merchantApproved)
-                            "Your merchant account is approved."
-                        else
-                            "Merchant accounts require approval before live payment collection.")
-                        if (!merchantApproved) {
-                            Button(onClick = { message = "Demo only: approval request noted on this device." }) {
-                                Text("Request approval (demo)")
-                            }
-                        }
+        Text("Topher Pay", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
+        Text("Simple and secure M-Pesa payment requests.")
+        Spacer(Modifier.height(24.dp))
+        Text(if (isSignUp) "Create account" else "Welcome back", style = MaterialTheme.typography.titleLarge)
+        Spacer(Modifier.height(12.dp))
+        OutlinedTextField(
+            value = email,
+            onValueChange = { email = it.trim() },
+            label = { Text("Email address") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true
+        )
+        Spacer(Modifier.height(10.dp))
+        OutlinedTextField(
+            value = password,
+            onValueChange = { password = it },
+            label = { Text("Password (at least 8 characters)") },
+            visualTransformation = PasswordVisualTransformation(),
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true
+        )
+        Spacer(Modifier.height(16.dp))
+        Button(
+            onClick = {
+                if (email.isBlank() || !email.contains("@")) {
+                    message = "Enter a valid email address."
+                } else if (password.length < 8) {
+                    message = "Your password must contain at least 8 characters."
+                } else {
+                    busy = true
+                    message = "Connecting securely..."
+                    supabaseAuth(email, password, isSignUp) { result ->
+                        message = result
+                        busy = false
                     }
                 }
-
-                Text("Create a payment request", style = MaterialTheme.typography.titleLarge)
-                OutlinedTextField(
-                    value = amount, onValueChange = { amount = it },
-                    label = { Text("Amount (KES)") }, modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = phone, onValueChange = { phone = it },
-                    label = { Text("Customer M-Pesa number") }, modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = note, onValueChange = { note = it },
-                    label = { Text("Payment description") }, modifier = Modifier.fillMaxWidth()
-                )
-                Button(
-                    onClick = {
-                        message = if (!merchantApproved) {
-                            "Your merchant account must be approved first."
-                        } else if (amount.isBlank() || phone.isBlank()) {
-                            "Enter an amount and customer phone number."
-                        } else {
-                            "Demo request created. No M-Pesa payment has been sent."
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                ) { Text("Create payment request") }
-            } else {
-                Text("Customer home", style = MaterialTheme.typography.titleLarge)
-                Text("Payment requests sent by merchants will appear here when the secure backend is connected.")
-            }
-
-            if (message.isNotBlank()) {
-                Spacer(Modifier.height(4.dp))
-                Text(message, color = MaterialTheme.colorScheme.primary)
-            }
+            },
+            enabled = !busy,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(if (busy) "Please wait..." else if (isSignUp) "Create account" else "Sign in")
         }
-
-        Text("M-Pesa integration is not active in this prototype. Never pay based only on a screenshot; verify payment status through the official transaction confirmation.")
+        TextButton(
+            onClick = {
+                isSignUp = !isSignUp
+                message = if (isSignUp) "Sign in to your existing account." else "Create a new account with your email."
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(if (isSignUp) "Already registered? Sign in" else "New to Topher Pay? Create an account")
+        }
+        Spacer(Modifier.height(12.dp))
+        Text(message, color = MaterialTheme.colorScheme.primary)
+        Spacer(Modifier.height(20.dp))
+        Text(
+            "Merchant accounts will require administrator approval before payment collection. M-Pesa payments are not active in this prototype.",
+            style = MaterialTheme.typography.bodySmall
+        )
     }
 }
