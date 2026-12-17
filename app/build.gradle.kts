@@ -14,23 +14,14 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.0"
+        // Set these to your Supabase Project URL and Publishable key before building.
+        buildConfigField("String", "SUPABASE_URL", "\"\"")
+        buildConfigField("String", "SUPABASE_PUBLISHABLE_KEY", "\"\"")
     }
 
     buildFeatures {
         compose = true
         buildConfig = true
-    }
-
-    // Replace these two placeholders with the Supabase Project URL and Publishable key.
-    // Publishable keys are intended for client use; never put a secret/service_role key here.
-    defaultConfig {
-        applicationId = "com.topherpay.app"
-        minSdk = 23
-        targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
-        buildConfigField("String", "SUPABASE_URL", "\"\"")
-        buildConfigField("String", "SUPABASE_PUBLISHABLE_KEY", "\"\"")
     }
 }
 
