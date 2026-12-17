@@ -14,9 +14,9 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.0"
-        // Set these to your Supabase Project URL and Publishable key before building.
-        buildConfigField("String", "SUPABASE_URL", "\"\"")
-        buildConfigField("String", "SUPABASE_PUBLISHABLE_KEY", "\"\"")
+        // Supabase public client configuration.
+        buildConfigField("String", "SUPABASE_URL", "\"https://ieensamkuqaevyjiultg.supabase.co\"")
+        buildConfigField("String", "SUPABASE_PUBLISHABLE_KEY", "\"sb_publishable_g23FRuRsdPgZo3UYhptbJA_-rLjgC1x\"")
     }
 
     buildFeatures {
