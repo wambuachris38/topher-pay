@@ -45,14 +45,36 @@ async function requireUser(req: AuthenticatedRequest, res: Response, next: NextF
   }
   const match = (req.header("authorization") ?? "").match(/^Bearer\s+(.+)$/i);
   if (!match) return res.status(401).json({ error: "UNAUTHORIZED", message: "A valid Supabase access token is required." });
-  const { data, error } = await supabase.auth.getUser(match[1]);
+  let data: { user: { id: string } | null };
+  let error: (Error & { status?: number; code?: string; cause?: { code?: string; message?: string } }) | null;
+  try {
+    const result = await supabase.auth.getUser(match[1]);
+    data = result.data;
+    error = result.error;
+  } catch (caught) {
+    const diagnostic = caught as Error & { cause?: { code?: string; message?: string } };
+    // Never log the bearer token or request headers.
+    console.error("Supabase access-token verification request failed", {
+      name: diagnostic.name,
+      message: diagnostic.message,
+      causeCode: diagnostic.cause?.code ?? null,
+      causeMessage: diagnostic.cause?.message ?? null
+    });
+    return res.status(503).json({ error: "SUPABASE_UNAVAILABLE", message: "The authentication service could not be reached. Please retry shortly." });
+  }
   if (error || !data.user) {
+    const diagnostic = error as (Error & { status?: number; code?: string; cause?: { code?: string; message?: string } }) | null;
     // Log only Supabase diagnostic metadata; never log the bearer token.
     console.error("Supabase access-token verification failed", {
-      status: error?.status ?? null,
-      code: error?.code ?? null,
-      message: error?.message ?? "No user returned"
+      status: diagnostic?.status ?? null,
+      code: diagnostic?.code ?? null,
+      message: diagnostic?.message ?? "No user returned",
+      causeCode: diagnostic?.cause?.code ?? null,
+      causeMessage: diagnostic?.cause?.message ?? null
     });
+    if (!diagnostic?.status || diagnostic.status === 0 || diagnostic.status >= 500) {
+      return res.status(503).json({ error: "SUPABASE_UNAVAILABLE", message: "The authentication service could not be reached. Please retry shortly." });
+    }
     return res.status(401).json({ error: "INVALID_TOKEN" });
   }
   req.userId = data.user.id;
