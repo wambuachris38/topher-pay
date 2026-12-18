@@ -68,6 +68,7 @@ private fun AuthScreen(onSignedIn: (String, String) -> Unit) {
     var forgotPassword by remember { mutableStateOf(false) }
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
+    var showPassword by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("Sign in or create your Topher Pay account.") }
     var busy by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp), verticalArrangement = Arrangement.Center) {
@@ -76,7 +77,7 @@ private fun AuthScreen(onSignedIn: (String, String) -> Unit) {
         Spacer(Modifier.height(24.dp))
         Text(if (forgotPassword) "Reset your password" else if (signup) "Create account" else "Welcome back", style = MaterialTheme.typography.titleLarge)
         OutlinedTextField(email, { email = it.trim() }, label = { Text("Email address") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-        if (!forgotPassword) OutlinedTextField(password, { password = it }, label = { Text("Password") }, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth(), singleLine = true)
+        if (!forgotPassword) OutlinedTextField(password, { password = it }, label = { Text("Password") }, visualTransformation = if (showPassword) androidx.compose.ui.text.input.VisualTransformation.None else PasswordVisualTransformation(), trailingIcon = { TextButton(onClick = { showPassword = !showPassword }) { Text(if (showPassword) "Hide" else "Show") } }, modifier = Modifier.fillMaxWidth(), singleLine = true)
         if (signup) Text("Use 8+ characters with uppercase, lowercase, a number and a special character.", style = MaterialTheme.typography.bodySmall)
         if (forgotPassword) Text("We will email you a secure password-reset link.", style = MaterialTheme.typography.bodySmall)
         Spacer(Modifier.height(12.dp))
