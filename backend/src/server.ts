@@ -46,7 +46,15 @@ async function requireUser(req: AuthenticatedRequest, res: Response, next: NextF
   const match = (req.header("authorization") ?? "").match(/^Bearer\s+(.+)$/i);
   if (!match) return res.status(401).json({ error: "UNAUTHORIZED", message: "A valid Supabase access token is required." });
   const { data, error } = await supabase.auth.getUser(match[1]);
-  if (error || !data.user) return res.status(401).json({ error: "INVALID_TOKEN" });
+  if (error || !data.user) {
+    // Log only Supabase diagnostic metadata; never log the bearer token.
+    console.error("Supabase access-token verification failed", {
+      status: error?.status ?? null,
+      code: error?.code ?? null,
+      message: error?.message ?? "No user returned"
+    });
+    return res.status(401).json({ error: "INVALID_TOKEN" });
+  }
   req.userId = data.user.id;
   req.accessToken = match[1];
   next();
