@@ -9,9 +9,34 @@ const supabaseUrl = process.env.SUPABASE_URL;
 const supabasePublishableKey = process.env.SUPABASE_PUBLISHABLE_KEY;
 const supabaseServiceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
 
+// Surface the underlying Node network error without ever logging credentials or tokens.
+const supabaseFetch: typeof fetch = async (input, init) => {
+  try {
+    return await fetch(input, init);
+  } catch (caught) {
+    const error = caught as any;
+    const cause = error?.cause as any;
+    let endpoint = "unknown";
+    try {
+      const parsed = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+      endpoint = `${parsed.hostname}${parsed.pathname}`;
+    } catch { /* Keep the endpoint redacted if it cannot be parsed. */ }
+    console.error("Supabase outbound network request failed", {
+      endpoint,
+      name: error?.name ?? null,
+      message: error?.message ?? null,
+      causeName: cause?.name ?? null,
+      causeCode: cause?.code ?? null,
+      causeMessage: cause?.message ?? null
+    });
+    throw caught;
+  }
+};
+
 const supabase = supabaseUrl && supabasePublishableKey
   ? createClient(supabaseUrl, supabasePublishableKey, {
-      auth: { persistSession: false, autoRefreshToken: false }
+      auth: { persistSession: false, autoRefreshToken: false },
+      global: { fetch: supabaseFetch }
     })
   : null;
 const adminDb: SupabaseClient | null = supabaseUrl && supabaseServiceRoleKey
@@ -35,7 +60,7 @@ const reviewStatuses = ["needs_information", "approved", "rejected", "suspended"
 function userClient(req: AuthenticatedRequest): SupabaseClient {
   return createClient(supabaseUrl!, supabasePublishableKey!, {
     auth: { persistSession: false, autoRefreshToken: false },
-    global: { headers: { Authorization: `Bearer ${req.accessToken}` } }
+    global: { fetch: supabaseFetch, headers: { Authorization: `Bearer ${req.accessToken}` } }
   });
 }
 
