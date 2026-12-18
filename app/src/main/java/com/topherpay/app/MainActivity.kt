@@ -26,10 +26,16 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme {
                 var token by remember { mutableStateOf<String?>(null) }
+                var refreshToken by remember { mutableStateOf<String?>(null) }
                 var email by remember { mutableStateOf("") }
                 Surface(Modifier.fillMaxSize()) {
-                    if (token == null) AuthScreen { e, t -> email = e; token = t }
-                    else AppHome(email, token!!, onSignOut = { token = null; email = "" })
+                    if (token == null || refreshToken == null) {
+                        AuthScreen { e, access, refresh -> email = e; token = access; refreshToken = refresh }
+                    } else {
+                        AppHome(email, token!!, refreshToken!!,
+                            onSessionRefreshed = { access, refresh -> token = access; refreshToken = refresh },
+                            onSignOut = { token = null; refreshToken = null; email = "" })
+                    }
                 }
             }
         }
@@ -62,8 +68,55 @@ private fun request(path: String, method: String = "GET", token: String? = null,
     return result
 }
 
+private fun refreshSupabaseSession(refreshToken: String): JSONObject {
+    val url = URL(BuildConfig.SUPABASE_URL.trimEnd('/') + "/auth/v1/token?grant_type=refresh_token")
+    val c = (url.openConnection() as HttpURLConnection).apply {
+        requestMethod = "POST"
+        connectTimeout = 15000
+        readTimeout = 15000
+        doOutput = true
+        setRequestProperty("apikey", BuildConfig.SUPABASE_PUBLISHABLE_KEY)
+        setRequestProperty("Content-Type", "application/json")
+    }
+    c.outputStream.use {
+        it.write(JSONObject().put("refresh_token", refreshToken).toString().toByteArray(Charsets.UTF_8))
+    }
+    val code = c.responseCode
+    val stream = if (code in 200..299) c.inputStream else c.errorStream
+    val raw = stream?.bufferedReader()?.use { it.readText() } ?: "{}"
+    c.disconnect()
+    val json = JSONObject(raw)
+    if (code !in 200..299) {
+        throw IllegalStateException(json.optString("message", json.optString("msg", "Session expired. Please sign in again.")))
+    }
+    if (json.optString("access_token").isBlank() || json.optString("refresh_token").isBlank()) {
+        throw IllegalStateException("Session refresh did not return valid credentials. Please sign in again.")
+    }
+    return json
+}
+
+private fun authenticatedRequest(
+    path: String,
+    method: String = "GET",
+    token: String,
+    refreshToken: String,
+    body: JSONObject? = null,
+    onSessionRefreshed: (String, String) -> Unit
+): JSONObject {
+    try {
+        return request(path, method, token, body)
+    } catch (first: Exception) {
+        if (first.message != "INVALID_TOKEN") throw first
+        val refreshed = refreshSupabaseSession(refreshToken)
+        val newAccessToken = refreshed.getString("access_token")
+        val newRefreshToken = refreshed.getString("refresh_token")
+        onSessionRefreshed(newAccessToken, newRefreshToken)
+        return request(path, method, newAccessToken, body)
+    }
+}
+
 @Composable
-private fun AuthScreen(onSignedIn: (String, String) -> Unit) {
+private fun AuthScreen(onSignedIn: (String, String, String) -> Unit) {
     var signup by remember { mutableStateOf(false) }
     var forgotPassword by remember { mutableStateOf(false) }
     var email by remember { mutableStateOf("") }
@@ -103,14 +156,16 @@ private fun AuthScreen(onSignedIn: (String, String) -> Unit) {
                         val stream = if (code in 200..299) c.inputStream else c.errorStream
                         val json = JSONObject(stream.bufferedReader().use { it.readText() }); c.disconnect()
                         val token = json.optString("access_token")
+                        val refresh = json.optString("refresh_token")
                         val msg = if (code !in 200..299) json.optString("msg", json.optString("message", "Authentication failed."))
                             else if (forgotPassword) "If an account exists for this email, Supabase has sent a password-reset link. Check your inbox and spam folder."
                             else if (signup && token.isBlank()) "Check your email to confirm your account, then sign in."
                             else if (signup) "Account created. Sign in to continue."
+                            else if (token.isBlank() || refresh.isBlank()) "Sign-in did not return a complete session. Please sign in again."
                             else "Signed in."
                         main.post {
                             busy = false; message = msg
-                            if (!signup && !forgotPassword && token.isNotBlank()) onSignedIn(email, token)
+                            if (!signup && !forgotPassword && token.isNotBlank() && refresh.isNotBlank()) onSignedIn(email, token, refresh)
                         }
                     } catch (e: Exception) { main.post { busy = false; message = e.message ?: "Connection failed." } }
                 }
@@ -128,7 +183,8 @@ private fun AuthScreen(onSignedIn: (String, String) -> Unit) {
 }
 
 @Composable
-private fun AppHome(email: String, token: String, onSignOut: () -> Unit) {
+private fun AppHome(email: String, token: String, refreshToken: String,
+                    onSessionRefreshed: (String, String) -> Unit, onSignOut: () -> Unit) {
     var profile by remember { mutableStateOf<JSONObject?>(null) }
     var merchants by remember { mutableStateOf<JSONArray?>(null) }
     var adminQueue by remember { mutableStateOf<JSONArray?>(null) }
@@ -145,13 +201,13 @@ private fun AppHome(email: String, token: String, onSignOut: () -> Unit) {
         busy = true
         io.execute {
             try {
-                val p = request("/api/me", token = token).optJSONObject("profile")
-                val m = request("/api/merchants/mine", token = token).optJSONArray("merchants")
+                val p = authenticatedRequest("/api/me", token = token, refreshToken = refreshToken, onSessionRefreshed = onSessionRefreshed).optJSONObject("profile")
+                val m = authenticatedRequest("/api/merchants/mine", token = token, refreshToken = refreshToken, onSessionRefreshed = onSessionRefreshed).optJSONArray("merchants")
                 var overview: JSONObject? = null
                 var queue: JSONArray? = null
                 if (p?.optString("role") == "admin") {
-                    overview = request("/api/admin/overview", token = token)
-                    queue = request("/api/admin/merchants", token = token).optJSONArray("merchants")
+                    overview = authenticatedRequest("/api/admin/overview", token = token, refreshToken = refreshToken, onSessionRefreshed = onSessionRefreshed)
+                    queue = authenticatedRequest("/api/admin/merchants", token = token, refreshToken = refreshToken, onSessionRefreshed = onSessionRefreshed).optJSONArray("merchants")
                 }
                 main.post { profile = p; merchants = m; adminOverview = overview; adminQueue = queue; status = "Account information loaded."; busy = false }
             } catch (e: Exception) { main.post { status = e.message ?: "Could not load account."; busy = false } }
@@ -181,9 +237,9 @@ private fun AppHome(email: String, token: String, onSignOut: () -> Unit) {
                 busy = true; status = "Submitting merchant application..."
                 io.execute {
                     try {
-                        request("/api/merchants", "POST", token, JSONObject()
+                        authenticatedRequest("/api/merchants", "POST", token, refreshToken, JSONObject()
                             .put("businessName", business).put("contactName", contact).put("contactPhone", phone)
-                            .put("collectionType", kind).put("destination", destination))
+                            .put("collectionType", kind).put("destination", destination), onSessionRefreshed)
                         main.post { status = "Application submitted as a draft. Refresh after submission."; business = ""; contact = ""; phone = ""; destination = ""; load() }
                     } catch (e: Exception) { main.post { busy = false; status = e.message ?: "Application failed." } }
                 }
@@ -213,7 +269,8 @@ private fun AppHome(email: String, token: String, onSignOut: () -> Unit) {
                         TextButton(enabled = !busy, onClick = {
                             busy = true
                             io.execute { try {
-                                request("/api/admin/merchants/$id/review", "PATCH", token, JSONObject().put("status", s).put("notes", notes))
+                                authenticatedRequest("/api/admin/merchants/$id/review", "PATCH", token, refreshToken,
+                                    JSONObject().put("status", s).put("notes", notes), onSessionRefreshed)
                                 main.post { status = "Merchant review saved."; notes = ""; load() }
                             } catch (e: Exception) { main.post { busy = false; status = e.message ?: "Review failed." } } }
                         }) { Text(label) }
