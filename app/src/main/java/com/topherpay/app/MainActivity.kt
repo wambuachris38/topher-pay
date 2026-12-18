@@ -65,6 +65,7 @@ private fun request(path: String, method: String = "GET", token: String? = null,
 @Composable
 private fun AuthScreen(onSignedIn: (String, String) -> Unit) {
     var signup by remember { mutableStateOf(false) }
+    var forgotPassword by remember { mutableStateOf(false) }
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var message by remember { mutableStateOf("Sign in or create your Topher Pay account.") }
@@ -73,44 +74,50 @@ private fun AuthScreen(onSignedIn: (String, String) -> Unit) {
         Text("Topher Pay", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
         Text("Simple and secure M-Pesa payment requests.")
         Spacer(Modifier.height(24.dp))
-        Text(if (signup) "Create account" else "Welcome back", style = MaterialTheme.typography.titleLarge)
+        Text(if (forgotPassword) "Reset your password" else if (signup) "Create account" else "Welcome back", style = MaterialTheme.typography.titleLarge)
         OutlinedTextField(email, { email = it.trim() }, label = { Text("Email address") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
         OutlinedTextField(password, { password = it }, label = { Text("Password") }, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth(), singleLine = true)
         if (signup) Text("Use 8+ characters with uppercase, lowercase, a number and a special character.", style = MaterialTheme.typography.bodySmall)
+        if (forgotPassword) Text("We will email you a secure password-reset link.", style = MaterialTheme.typography.bodySmall)
         Spacer(Modifier.height(12.dp))
         Button(enabled = !busy, modifier = Modifier.fillMaxWidth(), onClick = {
             if (!email.contains("@")) message = "Enter a valid email address."
             else if (signup && !strong(password)) message = "Password does not meet the requirements."
-            else if (password.isBlank()) message = "Enter your password."
+            else if (!forgotPassword && password.isBlank()) message = "Enter your password."
             else {
                 busy = true; message = "Connecting securely..."
                 io.execute {
                     try {
                         val base = BuildConfig.SUPABASE_URL.trimEnd('/')
-                        val path = if (signup) "/auth/v1/signup" else "/auth/v1/token?grant_type=password"
+                        val path = when { forgotPassword -> "/auth/v1/recover"; signup -> "/auth/v1/signup"; else -> "/auth/v1/token?grant_type=password" }
                         val c = (URL(base + path).openConnection() as HttpURLConnection).apply {
                             requestMethod = "POST"; connectTimeout = 15000; readTimeout = 15000; doOutput = true
                             setRequestProperty("apikey", BuildConfig.SUPABASE_PUBLISHABLE_KEY)
                             setRequestProperty("Content-Type", "application/json")
                         }
-                        c.outputStream.use { it.write(JSONObject().put("email", email).put("password", password).toString().toByteArray()) }
+                        val payload = JSONObject().put("email", email)
+                        if (!forgotPassword) payload.put("password", password)
+                        c.outputStream.use { it.write(payload.toString().toByteArray()) }
                         val code = c.responseCode
                         val stream = if (code in 200..299) c.inputStream else c.errorStream
                         val json = JSONObject(stream.bufferedReader().use { it.readText() }); c.disconnect()
                         val token = json.optString("access_token")
                         val msg = if (code !in 200..299) json.optString("msg", json.optString("message", "Authentication failed."))
+                            else if (forgotPassword) "If an account exists for this email, Supabase has sent a password-reset link. Check your inbox and spam folder."
                             else if (signup && token.isBlank()) "Check your email to confirm your account, then sign in."
                             else if (signup) "Account created. Sign in to continue."
                             else "Signed in."
                         main.post {
                             busy = false; message = msg
-                            if (!signup && token.isNotBlank()) onSignedIn(email, token)
+                            if (!signup && !forgotPassword && token.isNotBlank()) onSignedIn(email, token)
                         }
                     } catch (e: Exception) { main.post { busy = false; message = e.message ?: "Connection failed." } }
                 }
             }
         }) { Text(if (busy) "Please wait..." else if (signup) "Create account" else "Sign in") }
-        TextButton(onClick = { signup = !signup; message = if (signup) "Create a new account." else "Sign in to your account." }, modifier = Modifier.fillMaxWidth()) {
+        if (!signup && !forgotPassword) TextButton(onClick = { forgotPassword = true; message = "Enter your account email to receive a reset link." }, modifier = Modifier.fillMaxWidth()) { Text("Forgot password?") }
+        if (forgotPassword) TextButton(onClick = { forgotPassword = false; message = "Return to sign in." }, modifier = Modifier.fillMaxWidth()) { Text("Back to sign in") }
+        if (!forgotPassword) TextButton(onClick = { signup = !signup; message = if (signup) "Create a new account." else "Sign in to your account." }, modifier = Modifier.fillMaxWidth()) {
             Text(if (signup) "Already registered? Sign in" else "New? Create an account")
         }
         Text(message, color = MaterialTheme.colorScheme.primary)
