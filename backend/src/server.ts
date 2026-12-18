@@ -43,7 +43,7 @@ async function requireUser(req: AuthenticatedRequest, res: Response, next: NextF
   if (!supabase) {
     return res.status(503).json({ error: "SUPABASE_NOT_CONFIGURED" });
   }
-  const match = (req.header("authorization") ?? "").match(/^Bearer\\s+(.+)$/i);
+  const match = (req.header("authorization") ?? "").match(/^Bearer\s+(.+)$/i);
   if (!match) return res.status(401).json({ error: "UNAUTHORIZED", message: "A valid Supabase access token is required." });
   const { data, error } = await supabase.auth.getUser(match[1]);
   if (error || !data.user) return res.status(401).json({ error: "INVALID_TOKEN" });
@@ -94,7 +94,7 @@ app.post("/api/merchants", requireUser, async (req: AuthenticatedRequest, res: R
   const contactPhone = String(body.contactPhone ?? "").trim();
   const contactEmail = String(body.contactEmail ?? "").trim() || null;
   const destination = String(body.destination ?? "").trim();
-  if (!businessName || !contactName || !/^\\+?[0-9]{9,15}$/.test(contactPhone) ||
+  if (!businessName || !contactName || !/^\+?[0-9]{9,15}$/.test(contactPhone) ||
       !collectionTypes.includes(type as typeof collectionTypes[number]) || !destination) {
     return res.status(400).json({ error: "INVALID_APPLICATION", message: "Provide business/contact details, a valid phone number, collection type and destination." });
   }
