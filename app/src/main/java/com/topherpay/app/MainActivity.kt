@@ -41,6 +41,14 @@ class MainActivity : ComponentActivity() {
 
 private val authExecutor = Executors.newSingleThreadExecutor()
 
+private fun isStrongPassword(password: String): Boolean {
+    return password.length >= 8 &&
+        password.any { it.isUpperCase() } &&
+        password.any { it.isLowerCase() } &&
+        password.any { it.isDigit() } &&
+        password.any { !it.isLetterOrDigit() && !it.isWhitespace() }
+}
+
 private fun supabaseAuth(email: String, password: String, signUp: Boolean, callback: (String) -> Unit) {
     authExecutor.execute {
         try {
@@ -112,18 +120,28 @@ fun TopherPayAuthScreen() {
         OutlinedTextField(
             value = password,
             onValueChange = { password = it },
-            label = { Text("Password (at least 8 characters)") },
+            label = { Text("Password") },
             visualTransformation = PasswordVisualTransformation(),
             modifier = Modifier.fillMaxWidth(),
             singleLine = true
         )
+        if (isSignUp) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "Password requirements: 8+ characters, uppercase, lowercase, number and special character.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.secondary
+            )
+        }
         Spacer(Modifier.height(16.dp))
         Button(
             onClick = {
                 if (email.isBlank() || !email.contains("@")) {
                     message = "Enter a valid email address."
-                } else if (password.length < 8) {
-                    message = "Your password must contain at least 8 characters."
+                } else if (isSignUp && !isStrongPassword(password)) {
+                    message = "Use at least 8 characters with uppercase, lowercase, a number and a special character."
+                } else if (!isSignUp && password.isBlank()) {
+                    message = "Enter your password."
                 } else {
                     busy = true
                     message = "Connecting securely..."
