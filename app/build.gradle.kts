@@ -15,6 +15,7 @@ android {
         versionCode = 1
         versionName = "0.1.0"
         // Supabase public client configuration.
+        buildConfigField("String", "API_BASE_URL", "\"https://topher-pay-api.onrender.com\"")
         buildConfigField("String", "SUPABASE_URL", "\"https://ieensamkuqaevyjiultg.supabase.co\"")
         buildConfigField("String", "SUPABASE_PUBLISHABLE_KEY", "\"sb_publishable_g23FRuRsdPgZo3UYhptbJA_-rLjgC1x\"")
     }
