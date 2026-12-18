@@ -5,24 +5,16 @@ import android.os.Handler
 import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Button
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
@@ -33,213 +25,199 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContent {
             MaterialTheme {
-                Surface(modifier = Modifier.fillMaxSize()) {
-                    var signedIn by remember { mutableStateOf(false) }
-                    var signedInEmail by remember { mutableStateOf("") }
-                    if (signedIn) {
-                        TopherPayHomeScreen(
-                            email = signedInEmail,
-                            onSignOut = { signedIn = false; signedInEmail = "" }
-                        )
-                    } else {
-                        TopherPayAuthScreen(
-                            onSignedIn = { email ->
-                                signedInEmail = email
-                                signedIn = true
-                            }
-                        )
-                    }
+                var token by remember { mutableStateOf<String?>(null) }
+                var email by remember { mutableStateOf("") }
+                Surface(Modifier.fillMaxSize()) {
+                    if (token == null) AuthScreen { e, t -> email = e; token = t }
+                    else AppHome(email, token!!, onSignOut = { token = null; email = "" })
                 }
             }
         }
     }
 }
 
-private val authExecutor = Executors.newSingleThreadExecutor()
-private val mainHandler = Handler(Looper.getMainLooper())
+private val io = Executors.newFixedThreadPool(2)
+private val main = Handler(Looper.getMainLooper())
+private fun strong(p: String) = p.length >= 8 && p.any { it.isUpperCase() } &&
+    p.any { it.isLowerCase() } && p.any { it.isDigit() } &&
+    p.any { !it.isLetterOrDigit() && !it.isWhitespace() }
 
-private fun isStrongPassword(password: String): Boolean {
-    return password.length >= 8 &&
-        password.any { it.isUpperCase() } &&
-        password.any { it.isLowerCase() } &&
-        password.any { it.isDigit() } &&
-        password.any { !it.isLetterOrDigit() && !it.isWhitespace() }
-}
-
-private fun supabaseAuth(
-    email: String,
-    password: String,
-    signUp: Boolean,
-    callback: (String, Boolean) -> Unit
-) {
-    authExecutor.execute {
-        try {
-            val baseUrl = BuildConfig.SUPABASE_URL.trim().trimEnd('/')
-            val publishableKey = BuildConfig.SUPABASE_PUBLISHABLE_KEY.trim()
-            if (!baseUrl.startsWith("https://") || publishableKey.isBlank()) {
-                mainHandler.post {
-                    callback("App configuration is incomplete. Check the Supabase configuration.", false)
-                }
-                return@execute
-            }
-
-            val endpoint = if (signUp) "$baseUrl/auth/v1/signup" else "$baseUrl/auth/v1/token?grant_type=password"
-            val connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = 15000
-                readTimeout = 15000
-                doOutput = true
-                setRequestProperty("apikey", publishableKey)
-                setRequestProperty("Content-Type", "application/json")
-            }
-            val body = JSONObject().put("email", email).put("password", password).toString()
-            connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-            val code = connection.responseCode
-            val stream = if (code in 200..299) connection.inputStream else connection.errorStream
-            val response = stream.bufferedReader().use { it.readText() }
-            connection.disconnect()
-
-            val json = JSONObject(response)
-            val accessToken = json.optString("access_token")
-            val message = when {
-                code !in 200..299 -> json.optString("msg",
-                    json.optJSONObject("error")?.optString("message")
-                        ?: json.optString("message", "Authentication failed. Check your details and try again."))
-                signUp && accessToken.isBlank() ->
-                    "Registration submitted. Check your email to confirm your account, then sign in."
-                signUp -> "Account created. You can now sign in."
-                accessToken.isNotBlank() -> "Signed in successfully."
-                else -> "Sign-in response did not include a session. Please try again."
-            }
-            mainHandler.post { callback(message, !signUp && accessToken.isNotBlank()) }
-        } catch (e: Exception) {
-            mainHandler.post {
-                callback("Could not connect to Supabase. Check your internet connection and try again.", false)
-            }
-        }
+private fun request(path: String, method: String = "GET", token: String? = null, body: JSONObject? = null): JSONObject {
+    val url = URL(BuildConfig.API_BASE_URL.trimEnd('/') + path)
+    val c = (url.openConnection() as HttpURLConnection).apply {
+        requestMethod = method
+        connectTimeout = 15000
+        readTimeout = 15000
+        setRequestProperty("Content-Type", "application/json")
+        if (token != null) setRequestProperty("Authorization", "Bearer $token")
+        if (body != null) doOutput = true
     }
+    if (body != null) c.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+    val code = c.responseCode
+    val stream = if (code in 200..299) c.inputStream else c.errorStream
+    val raw = stream?.bufferedReader()?.use { it.readText() } ?: "{}"
+    c.disconnect()
+    val result = JSONObject(raw)
+    if (code !in 200..299) throw IllegalStateException(result.optString("message", result.optString("error", "Request failed ($code)")))
+    return result
 }
 
 @Composable
-fun TopherPayAuthScreen(onSignedIn: (String) -> Unit) {
-    var isSignUp by remember { mutableStateOf(false) }
+private fun AuthScreen(onSignedIn: (String, String) -> Unit) {
+    var signup by remember { mutableStateOf(false) }
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var message by remember { mutableStateOf("Sign in or create your Topher Pay account.") }
     var busy by remember { mutableStateOf(false) }
-
-    Column(
-        modifier = Modifier.fillMaxSize().padding(24.dp),
-        verticalArrangement = Arrangement.Center
-    ) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp), verticalArrangement = Arrangement.Center) {
         Text("Topher Pay", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
         Text("Simple and secure M-Pesa payment requests.")
         Spacer(Modifier.height(24.dp))
-        Text(if (isSignUp) "Create account" else "Welcome back", style = MaterialTheme.typography.titleLarge)
+        Text(if (signup) "Create account" else "Welcome back", style = MaterialTheme.typography.titleLarge)
+        OutlinedTextField(email, { email = it.trim() }, label = { Text("Email address") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+        OutlinedTextField(password, { password = it }, label = { Text("Password") }, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth(), singleLine = true)
+        if (signup) Text("Use 8+ characters with uppercase, lowercase, a number and a special character.", style = MaterialTheme.typography.bodySmall)
         Spacer(Modifier.height(12.dp))
-        OutlinedTextField(
-            value = email,
-            onValueChange = { email = it.trim() },
-            label = { Text("Email address") },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true
-        )
-        Spacer(Modifier.height(10.dp))
-        OutlinedTextField(
-            value = password,
-            onValueChange = { password = it },
-            label = { Text("Password") },
-            visualTransformation = PasswordVisualTransformation(),
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true
-        )
-        if (isSignUp) {
-            Spacer(Modifier.height(6.dp))
-            Text(
-                "Password requirements: 8+ characters, uppercase, lowercase, number and special character.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.secondary
-            )
-        }
-        Spacer(Modifier.height(16.dp))
-        Button(
-            onClick = {
-                if (email.isBlank() || !email.contains("@")) {
-                    message = "Enter a valid email address."
-                } else if (isSignUp && !isStrongPassword(password)) {
-                    message = "Use at least 8 characters with uppercase, lowercase, a number and a special character."
-                } else if (!isSignUp && password.isBlank()) {
-                    message = "Enter your password."
-                } else {
-                    busy = true
-                    message = "Connecting securely..."
-                    supabaseAuth(email, password, isSignUp) { result, authenticated ->
-                        message = result
-                        busy = false
-                        if (authenticated) onSignedIn(email)
-                    }
+        Button(enabled = !busy, modifier = Modifier.fillMaxWidth(), onClick = {
+            if (!email.contains("@")) message = "Enter a valid email address."
+            else if (signup && !strong(password)) message = "Password does not meet the requirements."
+            else if (password.isBlank()) message = "Enter your password."
+            else {
+                busy = true; message = "Connecting securely..."
+                io.execute {
+                    try {
+                        val base = BuildConfig.SUPABASE_URL.trimEnd('/')
+                        val path = if (signup) "/auth/v1/signup" else "/auth/v1/token?grant_type=password"
+                        val c = (URL(base + path).openConnection() as HttpURLConnection).apply {
+                            requestMethod = "POST"; connectTimeout = 15000; readTimeout = 15000; doOutput = true
+                            setRequestProperty("apikey", BuildConfig.SUPABASE_PUBLISHABLE_KEY)
+                            setRequestProperty("Content-Type", "application/json")
+                        }
+                        c.outputStream.use { it.write(JSONObject().put("email", email).put("password", password).toString().toByteArray()) }
+                        val code = c.responseCode
+                        val stream = if (code in 200..299) c.inputStream else c.errorStream
+                        val json = JSONObject(stream.bufferedReader().use { it.readText() }); c.disconnect()
+                        val token = json.optString("access_token")
+                        val msg = if (code !in 200..299) json.optString("msg", json.optString("message", "Authentication failed."))
+                            else if (signup && token.isBlank()) "Check your email to confirm your account, then sign in."
+                            else if (signup) "Account created. Sign in to continue."
+                            else "Signed in."
+                        main.post {
+                            busy = false; message = msg
+                            if (!signup && token.isNotBlank()) onSignedIn(email, token)
+                        }
+                    } catch (e: Exception) { main.post { busy = false; message = e.message ?: "Connection failed." } }
                 }
-            },
-            enabled = !busy,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text(if (busy) "Please wait..." else if (isSignUp) "Create account" else "Sign in")
+            }
+        }) { Text(if (busy) "Please wait..." else if (signup) "Create account" else "Sign in") }
+        TextButton(onClick = { signup = !signup; message = if (signup) "Create a new account." else "Sign in to your account." }, modifier = Modifier.fillMaxWidth()) {
+            Text(if (signup) "Already registered? Sign in" else "New? Create an account")
         }
-        TextButton(
-            onClick = {
-                isSignUp = !isSignUp
-                message = if (isSignUp) "Sign in to your existing account." else "Create a new account with your email."
-            },
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text(if (isSignUp) "Already registered? Sign in" else "New to Topher Pay? Create an account")
-        }
-        Spacer(Modifier.height(12.dp))
         Text(message, color = MaterialTheme.colorScheme.primary)
-        Spacer(Modifier.height(20.dp))
-        Text(
-            "Merchant accounts require administrator approval before payment collection. M-Pesa payments are not active in this prototype.",
-            style = MaterialTheme.typography.bodySmall
-        )
+        Spacer(Modifier.height(12.dp))
+        Text("Merchant registration requires approval. Live M-Pesa collection is not enabled in this build.", style = MaterialTheme.typography.bodySmall)
     }
 }
 
 @Composable
-private fun TopherPayHomeScreen(email: String, onSignOut: () -> Unit) {
-    Column(
-        modifier = Modifier.fillMaxSize().padding(24.dp),
-        verticalArrangement = Arrangement.Center
-    ) {
+private fun AppHome(email: String, token: String, onSignOut: () -> Unit) {
+    var profile by remember { mutableStateOf<JSONObject?>(null) }
+    var merchants by remember { mutableStateOf<JSONArray?>(null) }
+    var adminQueue by remember { mutableStateOf<JSONArray?>(null) }
+    var adminOverview by remember { mutableStateOf<JSONObject?>(null) }
+    var business by remember { mutableStateOf("") }
+    var contact by remember { mutableStateOf("") }
+    var phone by remember { mutableStateOf("") }
+    var kind by remember { mutableStateOf("pochi") }
+    var destination by remember { mutableStateOf("") }
+    var notes by remember { mutableStateOf("") }
+    var status by remember { mutableStateOf("Loading your account...") }
+    var busy by remember { mutableStateOf(false) }
+    fun load() {
+        busy = true
+        io.execute {
+            try {
+                val p = request("/api/me", token = token).optJSONObject("profile")
+                val m = request("/api/merchants/mine", token = token).optJSONArray("merchants")
+                var overview: JSONObject? = null
+                var queue: JSONArray? = null
+                if (p?.optString("role") == "admin") {
+                    overview = request("/api/admin/overview", token = token)
+                    queue = request("/api/admin/merchants", token = token).optJSONArray("merchants")
+                }
+                main.post { profile = p; merchants = m; adminOverview = overview; adminQueue = queue; status = "Account information loaded."; busy = false }
+            } catch (e: Exception) { main.post { status = e.message ?: "Could not load account."; busy = false } }
+        }
+    }
+    LaunchedEffect(token) { load() }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp)) {
         Text("Topher Pay", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
+        Text("Welcome, $email")
+        Text("Account role: ${profile?.optString("role") ?: "loading"}")
+        Spacer(Modifier.height(16.dp))
+        Text("Merchant registration", style = MaterialTheme.typography.titleLarge)
+        OutlinedTextField(business, { business = it }, label = { Text("Business name") }, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(contact, { contact = it }, label = { Text("Contact person") }, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(phone, { phone = it }, label = { Text("Contact phone (e.g. 2547...)") }, modifier = Modifier.fillMaxWidth())
+        Text("Collection method", style = MaterialTheme.typography.labelLarge)
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf("pochi" to "Pochi", "till" to "Till", "paybill" to "Paybill").forEach { (v, label) ->
+                FilterChip(selected = kind == v, onClick = { kind = v }, label = { Text(label) })
+            }
+        }
+        OutlinedTextField(destination, { destination = it }, label = { Text(when(kind) { "pochi" -> "Pochi M-Pesa phone number"; "till" -> "Till number"; else -> "Paybill number" }) }, modifier = Modifier.fillMaxWidth())
         Spacer(Modifier.height(8.dp))
-        Text("Welcome!", style = MaterialTheme.typography.headlineMedium)
-        Text("Signed in as $email", style = MaterialTheme.typography.bodyMedium)
-        Spacer(Modifier.height(28.dp))
-        Text("What would you like to do?", style = MaterialTheme.typography.titleLarge)
+        Button(enabled = !busy, modifier = Modifier.fillMaxWidth(), onClick = {
+            if (business.isBlank() || contact.isBlank() || phone.isBlank() || destination.isBlank()) status = "Complete all merchant application fields."
+            else {
+                busy = true; status = "Submitting merchant application..."
+                io.execute {
+                    try {
+                        request("/api/merchants", "POST", token, JSONObject()
+                            .put("businessName", business).put("contactName", contact).put("contactPhone", phone)
+                            .put("collectionType", kind).put("destination", destination))
+                        main.post { status = "Application submitted as a draft. Refresh after submission."; business = ""; contact = ""; phone = ""; destination = ""; load() }
+                    } catch (e: Exception) { main.post { busy = false; status = e.message ?: "Application failed." } }
+                }
+            }
+        }) { Text("Submit merchant application") }
         Spacer(Modifier.height(14.dp))
-        Button(
-            onClick = { },
-            enabled = false,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text("Request an M-Pesa payment — coming soon")
+        Text("Your merchant applications", style = MaterialTheme.typography.titleMedium)
+        Button(enabled = !busy, onClick = { load() }) { Text("Refresh status") }
+        merchants?.let { arr -> if (arr.length() == 0) Text("No applications yet.") else (0 until arr.length()).forEach { i ->
+            val item = arr.getJSONObject(i)
+            Text("${item.optString("business_name")} • ${item.optString("collection_type")} • ${item.optString("status")}")
+        } }
+        if (profile?.optString("role") == "admin") {
+            Spacer(Modifier.height(24.dp))
+            Divider()
+            Text("Administrator dashboard", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            adminOverview?.let { Text("Users: ${it.optInt("users")}   Merchants: ${it.optInt("merchants")}   Payment requests: ${it.optInt("paymentRequests")}") }
+            Text("Merchant review queue", style = MaterialTheme.typography.titleMedium)
+            adminQueue?.let { arr -> (0 until arr.length()).forEach { i ->
+                val item = arr.getJSONObject(i)
+                val id = item.optString("id")
+                Text("${item.optString("business_name")} • ${item.optString("collection_type")} • ${item.optString("status")}")
+                Text("Contact: ${item.optString("contact_name")} / ${item.optString("contact_phone")}")
+                OutlinedTextField(notes, { notes = it }, label = { Text("Review note") }, modifier = Modifier.fillMaxWidth())
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("approved" to "Approve", "needs_information" to "Request info", "rejected" to "Reject", "suspended" to "Suspend").forEach { (s, label) ->
+                        TextButton(enabled = !busy, onClick = {
+                            busy = true
+                            io.execute { try {
+                                request("/api/admin/merchants/$id/review", "PATCH", token, JSONObject().put("status", s).put("notes", notes))
+                                main.post { status = "Merchant review saved."; notes = ""; load() }
+                            } catch (e: Exception) { main.post { busy = false; status = e.message ?: "Review failed." } } }
+                        }) { Text(label) }
+                    }
+                }
+                Divider()
+            } }
+            Text("Payments are disabled. No customer can be charged from this dashboard yet.")
         }
-        Spacer(Modifier.height(10.dp))
-        Button(
-            onClick = { },
-            enabled = false,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text("Register as a merchant — coming soon")
-        }
-        Spacer(Modifier.height(20.dp))
-        Text(
-            "Your account is signed in. Merchant applications and payment collection will be enabled after the secure approval workflow is completed.",
-            style = MaterialTheme.typography.bodySmall
-        )
-        Spacer(Modifier.height(20.dp))
-        TextButton(onClick = onSignOut, modifier = Modifier.fillMaxWidth()) {
-            Text("Sign out")
-        }
+        Spacer(Modifier.height(12.dp))
+        Text(status, color = MaterialTheme.colorScheme.primary)
+        Spacer(Modifier.height(12.dp))
+        OutlinedButton(onClick = onSignOut, modifier = Modifier.fillMaxWidth()) { Text("Sign out") }
     }
 }
