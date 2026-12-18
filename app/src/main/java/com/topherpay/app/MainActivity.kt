@@ -76,7 +76,7 @@ private fun AuthScreen(onSignedIn: (String, String) -> Unit) {
         Spacer(Modifier.height(24.dp))
         Text(if (forgotPassword) "Reset your password" else if (signup) "Create account" else "Welcome back", style = MaterialTheme.typography.titleLarge)
         OutlinedTextField(email, { email = it.trim() }, label = { Text("Email address") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-        OutlinedTextField(password, { password = it }, label = { Text("Password") }, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth(), singleLine = true)
+        if (!forgotPassword) OutlinedTextField(password, { password = it }, label = { Text("Password") }, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth(), singleLine = true)
         if (signup) Text("Use 8+ characters with uppercase, lowercase, a number and a special character.", style = MaterialTheme.typography.bodySmall)
         if (forgotPassword) Text("We will email you a secure password-reset link.", style = MaterialTheme.typography.bodySmall)
         Spacer(Modifier.height(12.dp))
@@ -114,7 +114,7 @@ private fun AuthScreen(onSignedIn: (String, String) -> Unit) {
                     } catch (e: Exception) { main.post { busy = false; message = e.message ?: "Connection failed." } }
                 }
             }
-        }) { Text(if (busy) "Please wait..." else if (signup) "Create account" else "Sign in") }
+        }) { Text(if (busy) "Please wait..." else if (forgotPassword) "Send reset link" else if (signup) "Create account" else "Sign in") }
         if (!signup && !forgotPassword) TextButton(onClick = { forgotPassword = true; message = "Enter your account email to receive a reset link." }, modifier = Modifier.fillMaxWidth()) { Text("Forgot password?") }
         if (forgotPassword) TextButton(onClick = { forgotPassword = false; message = "Return to sign in." }, modifier = Modifier.fillMaxWidth()) { Text("Back to sign in") }
         if (!forgotPassword) TextButton(onClick = { signup = !signup; message = if (signup) "Create a new account." else "Sign in to your account." }, modifier = Modifier.fillMaxWidth()) {
