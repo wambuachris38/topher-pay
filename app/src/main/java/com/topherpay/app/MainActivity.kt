@@ -20,6 +20,10 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
 
+private data class SessionTokens(val accessToken: String, val refreshToken: String)
+@Volatile private var activeSession: SessionTokens? = null
+private val sessionLock = Any()
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -30,11 +34,23 @@ class MainActivity : ComponentActivity() {
                 var email by remember { mutableStateOf("") }
                 Surface(Modifier.fillMaxSize()) {
                     if (token == null || refreshToken == null) {
-                        AuthScreen { e, access, refresh -> email = e; token = access; refreshToken = refresh }
+                        AuthScreen { e, access, refresh ->
+                            email = e
+                            activeSession = SessionTokens(access, refresh)
+                            token = access
+                            refreshToken = refresh
+                        }
                     } else {
                         AppHome(email, token!!, refreshToken!!,
-                            onSessionRefreshed = { access, refresh -> token = access; refreshToken = refresh },
-                            onSignOut = { token = null; refreshToken = null; email = "" })
+                            onSessionRefreshed = { access, refresh ->
+                                main.post { token = access; refreshToken = refresh }
+                            },
+                            onSignOut = {
+                                activeSession = null
+                                token = null
+                                refreshToken = null
+                                email = ""
+                            })
                     }
                 }
             }
@@ -103,15 +119,30 @@ private fun authenticatedRequest(
     body: JSONObject? = null,
     onSessionRefreshed: (String, String) -> Unit
 ): JSONObject {
+    // Reuse a newer session if another request has already refreshed it.
+    val current = synchronized(sessionLock) {
+        activeSession ?: SessionTokens(token, refreshToken)
+    }
     try {
-        return request(path, method, token, body)
+        return request(path, method, current.accessToken, body)
     } catch (first: Exception) {
         if (first.message != "INVALID_TOKEN") throw first
-        val refreshed = refreshSupabaseSession(refreshToken)
-        val newAccessToken = refreshed.getString("access_token")
-        val newRefreshToken = refreshed.getString("refresh_token")
-        onSessionRefreshed(newAccessToken, newRefreshToken)
-        return request(path, method, newAccessToken, body)
+        // Serialize refreshes: Supabase rotates refresh tokens, so parallel refresh
+        // attempts with the same old token can invalidate one another.
+        val updated = synchronized(sessionLock) {
+            val latest = activeSession ?: current
+            if (latest.accessToken != current.accessToken) {
+                latest
+            } else {
+                val refreshed = refreshSupabaseSession(latest.refreshToken)
+                SessionTokens(
+                    refreshed.getString("access_token"),
+                    refreshed.getString("refresh_token")
+                ).also { activeSession = it }
+            }
+        }
+        main.post { onSessionRefreshed(updated.accessToken, updated.refreshToken) }
+        return request(path, method, updated.accessToken, body)
     }
 }
 
