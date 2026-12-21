@@ -53,6 +53,22 @@ const adminDb: SupabaseClient | null = supabaseUrl && adminKey
   : null;
 
 app.disable("x-powered-by");
+
+// Allow the separately hosted administrator portal to call this API.
+// Keep the allowlist explicit; do not use a wildcard for authenticated requests.
+const allowedOrigins = new Set(["https://topher-pay-admin.onrender.com"]);
+app.use((req: Request, res: Response, next: NextFunction) => {
+  const origin = req.header("origin");
+  if (origin && allowedOrigins.has(origin)) {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Vary", "Origin");
+    res.setHeader("Access-Control-Allow-Methods", "GET, PATCH, POST, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type");
+    res.setHeader("Access-Control-Max-Age", "86400");
+  }
+  if (req.method === "OPTIONS") return res.sendStatus(204);
+  next();
+});
 app.use(helmet());
 app.use(express.json({ limit: "32kb" }));
 
