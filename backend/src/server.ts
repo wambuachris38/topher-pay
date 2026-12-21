@@ -8,12 +8,8 @@ const app = express();
 const port = Number(process.env.PORT ?? 3000);
 const supabaseUrl = process.env.SUPABASE_URL;
 const supabasePublishableKey = process.env.SUPABASE_PUBLISHABLE_KEY;
-// Keep the server-only key on Render. Prefer the newer Supabase secret key;
-// retain the legacy service-role and publishable-key fallbacks for compatibility.
-const supabaseServerKey =
-  process.env.SUPABASE_SECRET_KEY ??
-  process.env.SUPABASE_SERVICE_ROLE_KEY ??
-  supabasePublishableKey;
+// User JWT verification uses the same project publishable key as the Android
+// client. Privileged database operations use the server-only secret key below.
 const supabaseServiceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
 
 // Surface the underlying Node network error without ever logging credentials or tokens.
@@ -40,10 +36,11 @@ const supabaseFetch: typeof fetch = async (input, init) => {
   }
 };
 
-// Use a server-only key to validate incoming user JWTs. The user's JWT is
-// still passed separately to auth.getUser(); the key only authenticates this API.
-const supabase = supabaseUrl && supabaseServerKey
-  ? createClient(supabaseUrl, supabaseServerKey, {
+// Validate user JWTs with the project's publishable key. The user's access
+// token is still passed separately to auth.getUser(); the publishable key
+// identifies this app, while the JWT identifies the signed-in user.
+const supabase = supabaseUrl && supabasePublishableKey
+  ? createClient(supabaseUrl, supabasePublishableKey, {
       auth: { persistSession: false, autoRefreshToken: false },
       global: { fetch: supabaseFetch }
     })
