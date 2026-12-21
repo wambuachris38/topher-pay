@@ -18,6 +18,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import java.util.concurrent.Executors
 
 private data class SessionTokens(val accessToken: String, val refreshToken: String)
@@ -174,7 +175,7 @@ private fun AuthScreen(onSignedIn: (String, String, String) -> Unit) {
                 io.execute {
                     try {
                         val base = BuildConfig.SUPABASE_URL.trimEnd('/')
-                        val path = when { forgotPassword -> "/auth/v1/recover"; signup -> "/auth/v1/signup"; else -> "/auth/v1/token?grant_type=password" }
+                        val path = when { forgotPassword -> "/auth/v1/recover?redirect_to=" + URLEncoder.encode("https://topher-pay-admin.onrender.com", "UTF-8"); signup -> "/auth/v1/signup"; else -> "/auth/v1/token?grant_type=password" }
                         val c = (URL(base + path).openConnection() as HttpURLConnection).apply {
                             requestMethod = "POST"; connectTimeout = 15000; readTimeout = 15000; doOutput = true
                             setRequestProperty("apikey", BuildConfig.SUPABASE_PUBLISHABLE_KEY)
