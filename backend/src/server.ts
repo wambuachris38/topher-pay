@@ -46,9 +46,23 @@ const supabase = supabaseUrl && supabasePublishableKey
     })
   : null;
 const adminKey = process.env.SUPABASE_SECRET_KEY ?? supabaseServiceRoleKey;
+
+// Supabase's newer sb_secret_* keys are API keys, not JWTs. supabase-js
+// duplicates its API key into Authorization: Bearer by default; remove that
+// duplicate for the privileged client and let Supabase authenticate via apikey.
+const adminSupabaseFetch: typeof fetch = async (input, init) => {
+  const headers = new Headers(input instanceof Request ? input.headers : undefined);
+  new Headers(init?.headers).forEach((value, key) => headers.set(key, value));
+  if (adminKey && headers.get("authorization") === `Bearer ${adminKey}`) {
+    headers.delete("authorization");
+  }
+  return supabaseFetch(input, { ...init, headers });
+};
+
 const adminDb: SupabaseClient | null = supabaseUrl && adminKey
   ? createClient(supabaseUrl, adminKey, {
-      auth: { persistSession: false, autoRefreshToken: false }
+      auth: { persistSession: false, autoRefreshToken: false },
+      global: { fetch: adminSupabaseFetch }
     })
   : null;
 
