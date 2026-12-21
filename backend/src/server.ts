@@ -188,7 +188,7 @@ app.get("/api/admin/overview", requireUser, requireAdmin, async (_req: Authentic
     adminDb!.from("payment_requests").select("id", { count: "exact", head: true })
   ]);
   if (users.error || merchants.error || requests.error) return res.status(500).json({ error: "DASHBOARD_LOAD_FAILED" });
-  return res.json({ users: users.count ?? 0, merchants: merchants.count ?? 0, paymentRequests: requests.count ?? 0, paymentsEnabled: false });
+  return res.json({ users: users.count ?? 0, merchants: merchants.count ?? 0, paymentRequests: requests.count ?? 0, paymentsEnabled: c2bEnabled });
 });
 
 app.get("/api/admin/merchants", requireUser, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
@@ -227,15 +227,165 @@ app.get("/api/admin/payment-requests", requireUser, requireAdmin, async (_req: A
   return res.json({ paymentRequests: data, paymentsEnabled: false });
 });
 
-// Live M-Pesa collection is intentionally disabled until Safaricom approval,
-// merchant destination verification, secure credentials, callbacks and idempotency
-// have been implemented and tested.
-app.post("/api/payments/stk-push", (_req: Request, res: Response) => res.status(503).json({
-  error: "PAYMENTS_DISABLED",
-  message: "Live M-Pesa collection is not enabled in this build."
-}));
-app.post("/api/payments/mpesa/callback", (_req: Request, res: Response) => res.status(503).json({
-  ResultCode: 1, ResultDesc: "Callback processing is not configured."
-}));
+// Manual payment requests: customers pay the merchant directly using the
+// merchant's own Till or Paybill, then submit the M-Pesa receipt code.
+// A payment is marked succeeded only after a matching Safaricom C2B callback.
+const c2bEnabled = process.env.ENABLE_C2B_CONFIRMATIONS === "true";
+
+app.get("/api/merchants/available", requireUser, async (_req: AuthenticatedRequest, res: Response) => {
+  if (!adminDb) return res.status(503).json({ error: "ADMIN_NOT_CONFIGURED" });
+  const { data, error } = await adminDb.from("merchants")
+    .select("id,business_name,collection_type,till_number,paybill_number,pochi_phone")
+    .eq("status", "approved").order("business_name", { ascending: true }).limit(500);
+  if (error) return res.status(500).json({ error: "MERCHANT_LOOKUP_FAILED" });
+  return res.json({ merchants: data ?? [] });
+});
+
+app.post("/api/payments/requests", requireUser, async (req: AuthenticatedRequest, res: Response) => {
+  if (!adminDb) return res.status(503).json({ error: "PAYMENTS_NOT_CONFIGURED" });
+  const merchantId = String(req.body?.merchantId ?? "");
+  const amount = Number(req.body?.amountKes);
+  const customerPhone = String(req.body?.customerPhone ?? "").trim();
+  const description = String(req.body?.description ?? "Topher Pay purchase").trim().slice(0, 120);
+  if (!merchantId || !Number.isSafeInteger(amount) || amount < 1 || amount > 250000 ||
+      !/^254[0-9]{9}$/.test(customerPhone)) {
+    return res.status(400).json({ error: "INVALID_PAYMENT_REQUEST", message: "Enter a valid merchant, whole KES amount and phone number in 2547XXXXXXXX format." });
+  }
+  const { data: merchant, error: merchantError } = await adminDb.from("merchants")
+    .select("id,business_name,collection_type,till_number,paybill_number,pochi_phone,status")
+    .eq("id", merchantId).eq("status", "approved").maybeSingle();
+  if (merchantError || !merchant) return res.status(404).json({ error: "MERCHANT_NOT_AVAILABLE" });
+
+  const type = String(merchant.collection_type);
+  const shortcode = type === "till" ? merchant.till_number : type === "paybill" ? merchant.paybill_number : null;
+  const destination = type === "till" ? String(merchant.till_number ?? "") :
+    type === "paybill" ? String(merchant.paybill_number ?? "") : String(merchant.pochi_phone ?? "");
+  if (!destination) return res.status(409).json({ error: "MERCHANT_DESTINATION_MISSING" });
+  if (type !== "pochi" && !c2bEnabled) {
+    return res.status(503).json({ error: "C2B_CONFIRMATIONS_NOT_ENABLED", message: "Automatic payment verification is not yet configured." });
+  }
+
+  const reference = `TP-${crypto.randomUUID().replace(/-/g, "").slice(0, 12).toUpperCase()}`;
+  const { data: payment, error } = await adminDb.from("payment_requests").insert({
+    merchant_id: merchant.id,
+    payment_account_id: null,
+    customer_user_id: req.userId,
+    customer_phone: customerPhone,
+    amount_kes: amount,
+    description: description || "Topher Pay purchase",
+    status: "pending",
+    idempotency_key: crypto.randomUUID(),
+    merchant_shortcode: shortcode,
+    payment_instructions: type === "paybill"
+      ? `Paybill: ${destination}. Account number/reference: ${reference}`
+      : type === "till"
+        ? `Buy Goods Till: ${destination}. Pay exactly KES ${amount}.`
+        : `Pochi la Biashara: ${destination}. Pay exactly KES ${amount}; verification is manual.`
+  }).select("id,merchant_id,amount_kes,status,payment_instructions,created_at").single();
+  if (error) return res.status(500).json({ error: "PAYMENT_REQUEST_FAILED", message: "Could not create the payment request." });
+  return res.status(201).json({
+    payment,
+    merchant: { id: merchant.id, businessName: merchant.business_name, collectionType: type, destination },
+    reference,
+    verification: type === "pochi" ? "manual" : "safaricom_c2b"
+  });
+});
+
+app.post("/api/payments/requests/:id/receipt", requireUser, async (req: AuthenticatedRequest, res: Response) => {
+  if (!adminDb) return res.status(503).json({ error: "PAYMENTS_NOT_CONFIGURED" });
+  const receipt = String(req.body?.receiptCode ?? "").trim().toUpperCase();
+  if (!/^[A-Z0-9]{8,16}$/.test(receipt)) {
+    return res.status(400).json({ error: "INVALID_RECEIPT_CODE", message: "Enter the M-Pesa receipt code exactly as shown in your confirmation message." });
+  }
+  const { data: payment, error: lookupError } = await adminDb.from("payment_requests")
+    .select("id,merchant_id,customer_user_id,amount_kes,status,merchant_shortcode")
+    .eq("id", req.params.id).eq("customer_user_id", req.userId).maybeSingle();
+  if (lookupError || !payment) return res.status(404).json({ error: "PAYMENT_NOT_FOUND" });
+  if (payment.status === "succeeded") return res.json({ status: "succeeded", verified: true });
+  if (!payment.merchant_shortcode) {
+    return res.status(409).json({ error: "MANUAL_VERIFICATION_ONLY", message: "Pochi payments require manual verification and cannot be automatically confirmed through C2B." });
+  }
+
+  const { data: callback, error: callbackError } = await adminDb.from("mpesa_c2b_transactions")
+    .select("id,amount_kes,merchant_id,transaction_id")
+    .eq("transaction_id", receipt).eq("merchant_id", payment.merchant_id).maybeSingle();
+  if (callbackError) return res.status(500).json({ error: "PAYMENT_VERIFICATION_LOOKUP_FAILED" });
+  if (!callback) {
+    const { error } = await adminDb.from("payment_requests").update({ customer_submitted_receipt: receipt })
+      .eq("id", payment.id).eq("status", "pending");
+    if (error) return res.status(500).json({ error: "RECEIPT_SUBMISSION_FAILED" });
+    return res.json({ status: "pending", verified: false, message: "Receipt submitted. Waiting for Safaricom confirmation." });
+  }
+  if (Number(callback.amount_kes) !== Number(payment.amount_kes)) {
+    return res.status(409).json({ error: "PAYMENT_AMOUNT_MISMATCH", message: "The confirmed M-Pesa amount does not match this payment request." });
+  }
+  const { error: updateError } = await adminDb.from("payment_requests").update({
+    customer_submitted_receipt: receipt, mpesa_receipt_number: receipt,
+    status: "succeeded", result_code: "0", result_description: "Confirmed by Safaricom C2B callback",
+    completed_at: new Date().toISOString()
+  }).eq("id", payment.id).eq("status", "pending");
+  if (updateError) return res.status(500).json({ error: "PAYMENT_UPDATE_FAILED" });
+  await adminDb.from("mpesa_c2b_transactions").update({ matched_payment_request_id: payment.id }).eq("id", callback.id);
+  return res.json({ status: "succeeded", verified: true });
+});
+
+// Safaricom C2B v2 confirmation callback. This endpoint accepts only callbacks
+// for a known approved merchant shortcode and stores each transaction once.
+app.post("/api/payments/c2b/confirmation", async (req: Request, res: Response) => {
+  if (!adminDb || !c2bEnabled) return res.status(503).json({ ResultCode: 1, ResultDesc: "C2B confirmation is not configured." });
+  const body = req.body ?? {};
+  const transactionId = String(body.TransID ?? "").trim().toUpperCase();
+  const shortcode = String(body.BusinessShortCode ?? "").trim();
+  const amount = Number(body.TransAmount);
+  if (!/^[A-Z0-9]{8,16}$/.test(transactionId) || !/^[0-9]{5,7}$/.test(shortcode) ||
+      !Number.isFinite(amount) || amount <= 0) {
+    return res.status(400).json({ ResultCode: 1, ResultDesc: "Invalid confirmation payload." });
+  }
+  const { data: merchant, error: merchantError } = await adminDb.from("merchants")
+    .select("id,collection_type,till_number,paybill_number")
+    .eq("status", "approved")
+    .or(`till_number.eq.${shortcode},paybill_number.eq.${shortcode}`)
+    .maybeSingle();
+  if (merchantError || !merchant) {
+    console.warn("C2B callback received for an unregistered shortcode.");
+    return res.json({ ResultCode: 0, ResultDesc: "Accepted" });
+  }
+  const { error: insertError } = await adminDb.from("mpesa_c2b_transactions").upsert({
+    merchant_id: merchant.id,
+    shortcode,
+    transaction_id: transactionId,
+    amount_kes: amount,
+    bill_reference: body.BillRefNumber ? String(body.BillRefNumber).trim() : null,
+    phone_masked: body.MSISDN ? String(body.MSISDN) : null,
+    transaction_time: body.TransTime ? String(body.TransTime) : null,
+    raw_payload: body
+  }, { onConflict: "transaction_id", ignoreDuplicates: true });
+  if (insertError) {
+    console.error("Could not store C2B callback", { code: insertError.code, message: insertError.message });
+    return res.status(500).json({ ResultCode: 1, ResultDesc: "Could not record confirmation." });
+  }
+
+  // A Till callback often has no bill reference, so the customer supplies the
+  // receipt code in-app. Match by receipt + merchant + exact amount.
+  const { data: payment } = await adminDb.from("payment_requests")
+    .select("id,amount_kes")
+    .eq("merchant_id", merchant.id)
+    .eq("customer_submitted_receipt", transactionId)
+    .eq("status", "pending")
+    .maybeSingle();
+  if (payment && Number(payment.amount_kes) === amount) {
+    const { error: updateError } = await adminDb.from("payment_requests").update({
+      mpesa_receipt_number: transactionId,
+      status: "succeeded",
+      result_code: "0",
+      result_description: "Confirmed by Safaricom C2B callback",
+      completed_at: new Date().toISOString()
+    }).eq("id", payment.id).eq("status", "pending");
+    if (!updateError) {
+      await adminDb.from("mpesa_c2b_transactions").update({ matched_payment_request_id: payment.id }).eq("transaction_id", transactionId);
+    }
+  }
+  return res.json({ ResultCode: 0, ResultDesc: "Accepted" });
+});
 
 app.listen(port, () => console.log(`Topher Pay API listening on port ${port}`));
