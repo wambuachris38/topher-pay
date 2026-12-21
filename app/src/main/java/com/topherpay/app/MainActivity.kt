@@ -326,47 +326,43 @@ private fun AppHome(email: String, token: String, refreshToken: String,
             }
             Spacer(Modifier.height(12.dp))
         }
-        Text("Pay a merchant", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-        Text("Choose an approved merchant and pay directly to their registered M-Pesa destination.")
+        Text("Prompt customer to pay", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+        Text("Select your approved business, enter the customer's M-Pesa number and amount, then send an STK Push to their phone. Payments are collected through Topher's central M-Pesa account.")
         Box {
             OutlinedButton(onClick = { merchantMenuExpanded = true }, modifier = Modifier.fillMaxWidth()) {
-                Text(selectedMerchantName)
+                Text(if (selectedMerchantName == "Choose an approved merchant") selectedMerchantName else selectedMerchantName)
             }
             DropdownMenu(expanded = merchantMenuExpanded, onDismissRequest = { merchantMenuExpanded = false }) {
-                val choices = availableMerchants
-                if (choices != null) {
-                    (0 until choices.length()).forEach { index ->
-                        val item = choices.getJSONObject(index)
-                        DropdownMenuItem(
-                            text = { Text(item.optString("business_name") + " • " + item.optString("collection_type").uppercase()) },
-                            onClick = {
-                                selectedMerchantId = item.optString("id")
-                                selectedMerchantName = item.optString("business_name")
-                                merchantMenuExpanded = false
-                            }
-                        )
-                    }
+                approvedOwned.forEach { item ->
+                    DropdownMenuItem(
+                        text = { Text(item.optString("business_name")) },
+                        onClick = {
+                            selectedMerchantId = item.optString("id")
+                            selectedMerchantName = item.optString("business_name")
+                            merchantMenuExpanded = false
+                        }
+                    )
                 }
             }
         }
         OutlinedTextField(paymentAmount, { paymentAmount = it.filter(Char::isDigit) },
             label = { Text("Amount (KES)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
         OutlinedTextField(paymentPhone, { paymentPhone = it.filter { ch -> ch.isDigit() }.take(12) },
-            label = { Text("Your M-Pesa number (2547XXXXXXXX)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+            label = { Text("Customer M-Pesa number (2547XXXXXXXX)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
         OutlinedTextField(paymentDescription, { paymentDescription = it.take(120) },
-            label = { Text("What are you paying for?") }, modifier = Modifier.fillMaxWidth())
-        Button(enabled = !paymentBusy, modifier = Modifier.fillMaxWidth(), onClick = {
+            label = { Text("Payment description") }, modifier = Modifier.fillMaxWidth())
+        Button(enabled = !paymentBusy && approvedOwned.isNotEmpty(), modifier = Modifier.fillMaxWidth(), onClick = {
             val amount = paymentAmount.toIntOrNull()
-            if (selectedMerchantId.isBlank()) paymentStatus = "Choose an approved merchant first."
+            if (selectedMerchantId.isBlank()) paymentStatus = "Choose your approved business first."
             else if (amount == null || amount < 1) paymentStatus = "Enter a valid whole KES amount."
-            else if (!Regex("^254[0-9]{9}$").matches(paymentPhone)) paymentStatus = "Enter your phone in 2547XXXXXXXX format."
+            else if (!Regex("^254(?:7|1)[0-9]{8}$").matches(paymentPhone)) paymentStatus = "Enter the customer's number in 2547XXXXXXXX format."
             else {
                 paymentBusy = true
-                paymentStatus = "Creating payment instructions..."
+                paymentStatus = "Sending STK Push request..."
                 io.execute {
                     try {
                         val result = authenticatedRequest(
-                            "/api/payments/requests", "POST", token, refreshToken,
+                            "/api/merchant/payments/stk-push", "POST", token, refreshToken,
                             JSONObject().put("merchantId", selectedMerchantId).put("amountKes", amount)
                                 .put("customerPhone", paymentPhone).put("description", paymentDescription),
                             onSessionRefreshed
@@ -374,66 +370,50 @@ private fun AppHome(email: String, token: String, refreshToken: String,
                         val payment = result.getJSONObject("payment")
                         main.post {
                             paymentId = payment.optString("id")
-                            paymentInstructions = payment.optString("payment_instructions")
-                            paymentStatus = "Payment request created. Follow the instructions below."
-                            receiptCode = ""
+                            paymentStatus = result.optString("message", "STK Push sent. Ask the customer to enter their M-Pesa PIN.")
                             paymentBusy = false
+                            paymentAmount = ""
+                            paymentPhone = ""
+                            paymentDescription = "Topher Pay"
+                            load()
                         }
                     } catch (e: Exception) {
-                        main.post { paymentStatus = e.message ?: "Could not create payment request."; paymentBusy = false }
+                        main.post { paymentStatus = e.message ?: "Could not send STK Push."; paymentBusy = false }
                     }
                 }
             }
-        }) { Text(if (paymentBusy) "Please wait..." else "Create payment instructions") }
-        if (paymentInstructions.isNotBlank()) {
-            Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(14.dp)) {
-                    Text("How to pay", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                    Text(paymentInstructions)
-                    Text("After paying in M-Pesa, enter the receipt code below.")
-                    OutlinedTextField(receiptCode, { receiptCode = it.uppercase().filter { ch -> ch.isLetterOrDigit() }.take(16) },
-                        label = { Text("M-Pesa receipt code") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-                    Button(enabled = !paymentBusy && receiptCode.length >= 8, onClick = {
-                        paymentBusy = true
-                        io.execute {
-                            try {
-                                val result = authenticatedRequest(
-                                    "/api/payments/requests/$paymentId/receipt", "POST", token, refreshToken,
-                                    JSONObject().put("receiptCode", receiptCode), onSessionRefreshed
-                                )
-                                main.post {
-                                    paymentStatus = result.optString("message",
-                                        if (result.optBoolean("verified")) "Payment verified successfully." else "Receipt received; awaiting verification.")
-                                    paymentBusy = false
-                                }
-                            } catch (e: Exception) {
-                                main.post { paymentStatus = e.message ?: "Receipt submission failed."; paymentBusy = false }
+        }) { Text(if (paymentBusy) "Sending..." else "Prompt customer to pay") }
+        if (paymentId.isNotBlank()) {
+            OutlinedButton(enabled = !paymentBusy, modifier = Modifier.fillMaxWidth(), onClick = {
+                paymentBusy = true
+                io.execute {
+                    try {
+                        val result = authenticatedRequest(
+                            "/api/merchant/payments/$paymentId", token = token, refreshToken = refreshToken,
+                            onSessionRefreshed = onSessionRefreshed
+                        )
+                        val p = result.optJSONObject("payment")
+                        main.post {
+                            val currentStatus = p?.optString("status") ?: "unknown"
+                            val receipt = p?.optString("mpesa_receipt_number").orEmpty()
+                            paymentStatus = when (currentStatus) {
+                                "succeeded" -> "Payment confirmed by Safaricom. Receipt: $receipt"
+                                "failed" -> "Payment failed or was cancelled. You can send a new request."
+                                else -> "Payment status: $currentStatus. Waiting for the customer's M-Pesa response."
                             }
+                            paymentBusy = false
+                            load()
                         }
-                    }) { Text("Submit receipt") }
-                    OutlinedButton(enabled = !paymentBusy, onClick = {
-                        paymentBusy = true
-                        io.execute {
-                            try {
-                                val result = authenticatedRequest(
-                                    "/api/payments/requests/$paymentId", token = token, refreshToken = refreshToken,
-                                    onSessionRefreshed = onSessionRefreshed
-                                )
-                                val p = result.optJSONObject("payment")
-                                main.post {
-                                    paymentStatus = "Payment status: " + (p?.optString("status") ?: "unknown")
-                                    paymentBusy = false
-                                }
-                            } catch (e: Exception) {
-                                main.post { paymentStatus = e.message ?: "Could not check payment status."; paymentBusy = false }
-                            }
-                        }
-                    }) { Text("Check payment status") }
+                    } catch (e: Exception) {
+                        main.post { paymentStatus = e.message ?: "Could not check payment status."; paymentBusy = false }
+                    }
                 }
-            }
+            }) { Text("Check latest payment status") }
         }
         if (paymentStatus.isNotBlank()) Text(paymentStatus, color = MaterialTheme.colorScheme.primary)
-        Text("Pochi payments require merchant verification. Till and Paybill payments remain pending until a Safaricom confirmation is received.", style = MaterialTheme.typography.bodySmall)
+        if (approvedOwned.isEmpty()) {
+            Text("Your business must be approved before you can prompt customers to pay.", style = MaterialTheme.typography.bodySmall)
+        }
         Spacer(Modifier.height(18.dp))
         Divider()
         Spacer(Modifier.height(18.dp))
@@ -496,7 +476,7 @@ private fun AppHome(email: String, token: String, refreshToken: String,
                 }
                 Divider()
             } }
-            Text("Payments are disabled. No customer can be charged from this dashboard yet.")
+            Text("Merchant-initiated STK Push is available after Daraja sandbox configuration and callback setup are verified.")
         }
         Spacer(Modifier.height(12.dp))
         Text(status, color = MaterialTheme.colorScheme.primary)
