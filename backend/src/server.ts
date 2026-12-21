@@ -223,6 +223,195 @@ app.get("/api/merchant/payments", requireUser, async (req: AuthenticatedRequest,
   return res.json({ payments: data ?? [] });
 });
 
+// Merchant-initiated M-Pesa Express (STK Push). Funds are collected by Topher's
+// central shortcode; merchant ownership is retained on each payment request.
+const stkEnabled = process.env.ENABLE_STK_PUSH === "true";
+const darajaEnvironment = process.env.DARAJA_ENVIRONMENT === "production" ? "production" : "sandbox";
+const darajaBaseUrl = darajaEnvironment === "production"
+  ? "https://api.safaricom.co.ke"
+  : "https://sandbox.safaricom.co.ke";
+const darajaCallbackToken = process.env.DARAJA_CALLBACK_TOKEN ?? "";
+
+function darajaTimestamp(): string {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Africa/Nairobi", year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23"
+  }).formatToParts(new Date());
+  const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
+  return values.year + values.month + values.day + values.hour + values.minute + values.second;
+}
+
+async function darajaAccessToken(): Promise<string> {
+  const key = process.env.DARAJA_CONSUMER_KEY ?? "";
+  const secret = process.env.DARAJA_CONSUMER_SECRET ?? "";
+  if (!key || !secret) throw new Error("DARAJA_CREDENTIALS_MISSING");
+  const authorization = Buffer.from(key + ":" + secret).toString("base64");
+  const response = await fetch(darajaBaseUrl + "/oauth/v1/generate?grant_type=client_credentials", {
+    headers: { Authorization: "Basic " + authorization }
+  });
+  const payload = await response.json() as { access_token?: string };
+  if (!response.ok || !payload.access_token) throw new Error("DARAJA_AUTH_FAILED");
+  return payload.access_token;
+}
+
+app.post("/api/merchant/payments/stk-push", requireUser, async (req: AuthenticatedRequest, res: Response) => {
+  if (!adminDb) return res.status(503).json({ error: "PAYMENTS_NOT_CONFIGURED" });
+  if (!stkEnabled) return res.status(503).json({ error: "STK_PUSH_DISABLED", message: "STK Push is not enabled on this server." });
+  const shortcode = (process.env.DARAJA_SHORTCODE ?? "").trim();
+  const passkey = process.env.DARAJA_PASSKEY ?? "";
+  if (!shortcode || !passkey || !/^[0-9]{5,7}$/.test(shortcode) || darajaCallbackToken.length < 32) {
+    return res.status(503).json({ error: "DARAJA_CONFIGURATION_INCOMPLETE", message: "Daraja shortcode, passkey and callback token must be configured." });
+  }
+  const merchantId = String(req.body?.merchantId ?? "");
+  const amount = Number(req.body?.amountKes);
+  const customerPhone = String(req.body?.customerPhone ?? "").replace(/^\+/, "").trim();
+  const description = String(req.body?.description ?? "Topher Pay").trim().slice(0, 120) || "Topher Pay";
+  if (!merchantId || !Number.isSafeInteger(amount) || amount < 1 || amount > 250000 ||
+      !/^254(?:7|1)[0-9]{8}$/.test(customerPhone)) {
+    return res.status(400).json({ error: "INVALID_STK_REQUEST", message: "Enter a valid approved business, whole KES amount and Kenyan M-Pesa number in 2547XXXXXXXX format." });
+  }
+  const { data: merchant, error: merchantError } = await adminDb.from("merchants")
+    .select("id,business_name,owner_user_id,status")
+    .eq("id", merchantId).eq("owner_user_id", req.userId).eq("status", "approved").maybeSingle();
+  if (merchantError || !merchant) return res.status(404).json({ error: "APPROVED_MERCHANT_NOT_FOUND" });
+
+  const transactionType = process.env.DARAJA_TRANSACTION_TYPE === "CustomerBuyGoodsOnline"
+    ? "CustomerBuyGoodsOnline" : "CustomerPayBillOnline";
+  const partyB = (process.env.DARAJA_PARTY_B ?? shortcode).trim();
+  if (!/^[0-9]{5,7}$/.test(partyB)) return res.status(503).json({ error: "DARAJA_PARTY_B_INVALID" });
+
+  const reference = ("TP" + randomUUID().replace(/-/g, "").slice(0, 10).toUpperCase()).slice(0, 12);
+  const { data: payment, error: insertError } = await adminDb.from("payment_requests").insert({
+    merchant_id: merchant.id,
+    payment_account_id: null,
+    customer_user_id: null,
+    initiated_by_user_id: req.userId,
+    customer_phone: customerPhone,
+    amount_kes: amount,
+    description,
+    status: "pending",
+    idempotency_key: randomUUID(),
+    merchant_shortcode: shortcode,
+    payment_instructions: "STK Push requested from Topher's central M-Pesa account."
+  }).select("id,merchant_id,amount_kes,status,customer_phone,description,requested_at").single();
+  if (insertError || !payment) return res.status(500).json({ error: "PAYMENT_REQUEST_FAILED", message: "Could not create the payment record." });
+
+  try {
+    const timestamp = darajaTimestamp();
+    const password = Buffer.from(shortcode + passkey + timestamp).toString("base64");
+    const accessToken = await darajaAccessToken();
+    const callbackUrl = "https://topher-pay-api.onrender.com/api/payments/stk/callback/" + darajaCallbackToken;
+    const stkResponse = await fetch(darajaBaseUrl + "/mpesa/stkpush/v1/processrequest", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + accessToken, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        BusinessShortCode: shortcode,
+        Password: password,
+        Timestamp: timestamp,
+        TransactionType: transactionType,
+        Amount: amount,
+        PartyA: customerPhone,
+        PartyB: partyB,
+        PhoneNumber: customerPhone,
+        CallBackURL: callbackUrl,
+        AccountReference: reference,
+        TransactionDesc: description.replace(/[^A-Za-z0-9 ]/g, "").slice(0, 13) || "Topher Pay"
+      })
+    });
+    const provider = await stkResponse.json() as {
+      ResponseCode?: string; ResponseDescription?: string; CustomerMessage?: string;
+      CheckoutRequestID?: string; MerchantRequestID?: string; errorMessage?: string;
+    };
+    if (!stkResponse.ok || provider.ResponseCode !== "0" || !provider.CheckoutRequestID) {
+      await adminDb!.from("payment_requests").update({
+        status: "failed",
+        result_code: provider.ResponseCode ?? "DARAJA_REQUEST_FAILED",
+        result_description: String(provider.errorMessage ?? provider.ResponseDescription ?? "Safaricom did not accept the STK request.").slice(0, 500),
+        completed_at: new Date().toISOString()
+      }).eq("id", payment.id).eq("status", "pending");
+      return res.status(502).json({ error: "STK_PUSH_REQUEST_FAILED", message: provider.errorMessage ?? provider.ResponseDescription ?? "Safaricom did not accept the STK request." });
+    }
+    const { error: updateError } = await adminDb!.from("payment_requests").update({
+      daraja_checkout_request_id: provider.CheckoutRequestID,
+      daraja_merchant_request_id: provider.MerchantRequestID ?? null,
+      result_description: provider.ResponseDescription ?? "STK Push accepted by Safaricom."
+    }).eq("id", payment.id);
+    if (updateError) return res.status(500).json({ error: "STK_REQUEST_TRACKING_FAILED", message: "Safaricom accepted the request but tracking could not be saved. Contact support before retrying." });
+    return res.status(201).json({
+      payment: { ...payment, status: "pending" },
+      checkoutRequestId: provider.CheckoutRequestID,
+      message: provider.CustomerMessage ?? "STK Push sent. Ask the customer to enter their M-Pesa PIN."
+    });
+  } catch (caught) {
+    console.error("Daraja STK Push request failed", { message: (caught as Error)?.message ?? "unknown" });
+    await adminDb.from("payment_requests").update({
+      status: "failed", result_code: "STK_REQUEST_ERROR",
+      result_description: "The STK request could not be completed.",
+      completed_at: new Date().toISOString()
+    }).eq("id", payment.id).eq("status", "pending");
+    return res.status(502).json({ error: "STK_PUSH_UNAVAILABLE", message: "Could not contact Safaricom. Please retry after checking payment activity." });
+  }
+});
+
+app.get("/api/merchant/payments/:id", requireUser, async (req: AuthenticatedRequest, res: Response) => {
+  if (!adminDb) return res.status(503).json({ error: "PAYMENTS_NOT_CONFIGURED" });
+  const { data, error } = await adminDb.from("payment_requests")
+    .select("id,merchant_id,amount_kes,customer_phone,description,status,mpesa_receipt_number,result_description,requested_at,completed_at")
+    .eq("id", req.params.id).eq("initiated_by_user_id", req.userId).maybeSingle();
+  if (error) return res.status(500).json({ error: "PAYMENT_STATUS_LOOKUP_FAILED" });
+  if (!data) return res.status(404).json({ error: "PAYMENT_NOT_FOUND" });
+  return res.json({ payment: data, verified: data.status === "succeeded" });
+});
+
+app.post("/api/payments/stk/callback/:token", async (req: Request, res: Response) => {
+  if (!adminDb || darajaCallbackToken.length < 32) {
+    return res.status(503).json({ ResultCode: 1, ResultDesc: "Callback not configured." });
+  }
+  const supplied = Buffer.from(String(req.params.token ?? ""));
+  const expected = Buffer.from(darajaCallbackToken);
+  if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
+    return res.status(403).json({ ResultCode: 1, ResultDesc: "Unauthorized callback." });
+  }
+  const callback = req.body?.Body?.stkCallback;
+  const checkoutId = String(callback?.CheckoutRequestID ?? "");
+  const resultCode = Number(callback?.ResultCode);
+  if (!checkoutId || !Number.isInteger(resultCode)) {
+    return res.status(400).json({ ResultCode: 1, ResultDesc: "Invalid callback payload." });
+  }
+  const { data: payment, error } = await adminDb.from("payment_requests")
+    .select("id,amount_kes,customer_phone,status")
+    .eq("daraja_checkout_request_id", checkoutId).maybeSingle();
+  if (error) return res.status(500).json({ ResultCode: 1, ResultDesc: "Payment lookup failed." });
+  if (!payment || payment.status !== "pending") return res.json({ ResultCode: 0, ResultDesc: "Accepted" });
+
+  const items = callback?.CallbackMetadata?.Item ?? [];
+  const metadata = Object.fromEntries(items.map((item: any) => [String(item.Name), item.Value]));
+  const amount = Number(metadata.Amount);
+  const phone = String(metadata.PhoneNumber ?? "");
+  const receipt = String(metadata.MpesaReceiptNumber ?? "").toUpperCase();
+  if (resultCode === 0) {
+    if (!Number.isFinite(amount) || amount !== Number(payment.amount_kes) ||
+        phone !== String(payment.customer_phone) || !/^[A-Z0-9]{8,16}$/.test(receipt)) {
+      console.error("STK callback did not match expected payment details", { checkoutId });
+      return res.status(409).json({ ResultCode: 1, ResultDesc: "Payment details did not match." });
+    }
+    const { error: updateError } = await adminDb.from("payment_requests").update({
+      status: "succeeded", mpesa_receipt_number: receipt, result_code: "0",
+      result_description: String(callback.ResultDesc ?? "Confirmed by Safaricom STK callback").slice(0, 500),
+      completed_at: new Date().toISOString()
+    }).eq("id", payment.id).eq("status", "pending");
+    if (updateError) return res.status(500).json({ ResultCode: 1, ResultDesc: "Could not update payment." });
+  } else {
+    const { error: updateError } = await adminDb.from("payment_requests").update({
+      status: "failed", result_code: String(resultCode),
+      result_description: String(callback.ResultDesc ?? "Customer did not complete the M-Pesa prompt.").slice(0, 500),
+      completed_at: new Date().toISOString()
+    }).eq("id", payment.id).eq("status", "pending");
+    if (updateError) return res.status(500).json({ ResultCode: 1, ResultDesc: "Could not update payment." });
+  }
+  return res.json({ ResultCode: 0, ResultDesc: "Accepted" });
+});
+
 // Admin dashboard data: all admin access is checked against profiles.role on the server.
 app.get("/api/admin/overview", requireUser, requireAdmin, async (_req: AuthenticatedRequest, res: Response) => {
   const [users, merchants, requests] = await Promise.all([
