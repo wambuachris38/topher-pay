@@ -135,7 +135,16 @@ async function requireAdmin(req: AuthenticatedRequest, res: Response, next: Next
   }
   const { data: profile, error } = await adminDb
     .from("profiles").select("role").eq("id", req.userId).maybeSingle();
-  if (error) return res.status(500).json({ error: "ADMIN_CHECK_FAILED" });
+  if (error) {
+    // Log database error metadata only; never expose user IDs or credentials.
+    console.error("Administrator profile lookup failed", {
+      code: (error as any).code ?? null,
+      message: error.message,
+      details: error.details ?? null,
+      hint: error.hint ?? null
+    });
+    return res.status(500).json({ error: "ADMIN_CHECK_FAILED" });
+  }
   if (profile?.role !== "admin") return res.status(403).json({ error: "ADMIN_ONLY" });
   next();
 }
