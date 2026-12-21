@@ -208,6 +208,21 @@ app.get("/api/merchants/mine", requireUser, async (req: AuthenticatedRequest, re
   return res.json({ merchants: data });
 });
 
+// Merchant dashboard: return payment activity only for businesses owned by the signed-in user.
+app.get("/api/merchant/payments", requireUser, async (req: AuthenticatedRequest, res: Response) => {
+  if (!adminDb) return res.status(503).json({ error: "PAYMENTS_NOT_CONFIGURED" });
+  const { data: ownedMerchants, error: merchantError } = await adminDb.from("merchants")
+    .select("id").eq("owner_user_id", req.userId);
+  if (merchantError) return res.status(500).json({ error: "MERCHANT_ACCESS_LOOKUP_FAILED" });
+  const merchantIds = (ownedMerchants ?? []).map((merchant: { id: string }) => merchant.id);
+  if (merchantIds.length === 0) return res.json({ payments: [] });
+  const { data, error } = await adminDb.from("payment_requests")
+    .select("id,merchant_id,customer_phone,amount_kes,description,status,customer_submitted_receipt,mpesa_receipt_number,requested_at,completed_at")
+    .in("merchant_id", merchantIds).order("requested_at", { ascending: false }).limit(100);
+  if (error) return res.status(500).json({ error: "MERCHANT_PAYMENTS_LOOKUP_FAILED" });
+  return res.json({ payments: data ?? [] });
+});
+
 // Admin dashboard data: all admin access is checked against profiles.role on the server.
 app.get("/api/admin/overview", requireUser, requireAdmin, async (_req: AuthenticatedRequest, res: Response) => {
   const [users, merchants, requests] = await Promise.all([
