@@ -45,7 +45,7 @@ const supabase = supabaseUrl && supabasePublishableKey
       global: { fetch: supabaseFetch }
     })
   : null;
-const adminKey = process.env.SUPABASE_SECRET_KEY ?? supabaseServiceRoleKey;
+const adminKey = supabaseServiceRoleKey ?? process.env.SUPABASE_SECRET_KEY;
 
 // Supabase's newer sb_secret_* keys are API keys, not JWTs. supabase-js
 // duplicates its API key into Authorization: Bearer by default; remove that
