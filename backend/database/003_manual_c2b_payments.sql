@@ -63,3 +63,8 @@ revoke all on public.mpesa_c2b_transactions from anon, authenticated;
 
 -- Do not grant clients update rights on payment_requests. Only the backend
 -- may change a request to succeeded after matching a Safaricom C2B callback.
+
+-- Prevent the same customer-supplied receipt from being attached to multiple requests.
+create unique index if not exists payment_requests_customer_receipt_unique
+  on public.payment_requests(customer_submitted_receipt)
+  where customer_submitted_receipt is not null;
