@@ -231,8 +231,8 @@ app.get("/api/admin/payment-requests", requireUser, requireAdmin, async (_req: A
 // Manual payment requests: customers pay the merchant directly using the
 // merchant's own Till or Paybill, then submit the M-Pesa receipt code.
 // A payment is marked succeeded only after a matching Safaricom C2B callback.
-const c2bEnabled = process.env.ENABLE_C2B_CONFIRMATIONS === "true";
 const c2bCallbackToken = process.env.DARAJA_C2B_CALLBACK_TOKEN ?? "";
+const c2bEnabled = process.env.ENABLE_C2B_CONFIRMATIONS === "true" && c2bCallbackToken.length >= 32;
 
 app.get("/api/merchants/available", requireUser, async (_req: AuthenticatedRequest, res: Response) => {
   if (!adminDb) return res.status(503).json({ error: "ADMIN_NOT_CONFIGURED" });
