@@ -1,4 +1,5 @@
 import "dotenv/config";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import express, { NextFunction, Request, Response } from "express";
 import helmet from "helmet";
 import { createClient, SupabaseClient } from "@supabase/supabase-js";
@@ -231,6 +232,7 @@ app.get("/api/admin/payment-requests", requireUser, requireAdmin, async (_req: A
 // merchant's own Till or Paybill, then submit the M-Pesa receipt code.
 // A payment is marked succeeded only after a matching Safaricom C2B callback.
 const c2bEnabled = process.env.ENABLE_C2B_CONFIRMATIONS === "true";
+const c2bCallbackToken = process.env.DARAJA_C2B_CALLBACK_TOKEN ?? "";
 
 app.get("/api/merchants/available", requireUser, async (_req: AuthenticatedRequest, res: Response) => {
   if (!adminDb) return res.status(503).json({ error: "ADMIN_NOT_CONFIGURED" });
@@ -265,7 +267,7 @@ app.post("/api/payments/requests", requireUser, async (req: AuthenticatedRequest
     return res.status(503).json({ error: "C2B_CONFIRMATIONS_NOT_ENABLED", message: "Automatic payment verification is not yet configured." });
   }
 
-  const reference = `TP-${crypto.randomUUID().replace(/-/g, "").slice(0, 12).toUpperCase()}`;
+  const reference = `TP-${randomUUID().replace(/-/g, "").slice(0, 12).toUpperCase()}`;
   const { data: payment, error } = await adminDb.from("payment_requests").insert({
     merchant_id: merchant.id,
     payment_account_id: null,
