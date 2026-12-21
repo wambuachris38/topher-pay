@@ -4,12 +4,11 @@
 
 -- Use text for collection types so Pochi can be represented without an enum migration.
 alter table public.merchants
+  drop constraint if exists merchant_collection_number_check;
+alter table public.merchants
   alter column collection_type type text using collection_type::text;
 alter table public.merchants
   add column if not exists pochi_phone text;
-
-alter table public.merchants
-  drop constraint if exists merchant_collection_number_check;
 alter table public.merchants
   add constraint merchant_collection_number_check check (
     (collection_type = 'till'
