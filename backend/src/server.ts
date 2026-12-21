@@ -45,7 +45,7 @@ const supabase = supabaseUrl && supabasePublishableKey
       global: { fetch: supabaseFetch }
     })
   : null;
-const adminKey = supabaseServiceRoleKey ?? process.env.SUPABASE_SECRET_KEY;
+const adminKey = process.env.SUPABASE_SECRET_KEY ?? supabaseServiceRoleKey;
 const adminDb: SupabaseClient | null = supabaseUrl && adminKey
   ? createClient(supabaseUrl, adminKey, {
       auth: { persistSession: false, autoRefreshToken: false }
