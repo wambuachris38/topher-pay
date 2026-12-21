@@ -276,7 +276,7 @@ app.post("/api/payments/requests", requireUser, async (req: AuthenticatedRequest
     amount_kes: amount,
     description: description || "Topher Pay purchase",
     status: "pending",
-    idempotency_key: crypto.randomUUID(),
+    idempotency_key: randomUUID(),
     merchant_shortcode: shortcode,
     payment_instructions: type === "paybill"
       ? `Paybill: ${destination}. Account number/reference: ${reference}`
@@ -372,8 +372,13 @@ app.post("/api/merchant/payments/:id/verify-pochi", requireUser, async (req: Aut
 
 // Safaricom C2B v2 confirmation callback. This endpoint accepts only callbacks
 // for a known approved merchant shortcode and stores each transaction once.
-app.post("/api/payments/c2b/confirmation", async (req: Request, res: Response) => {
+app.post("/api/payments/c2b/confirmation/:token", async (req: Request, res: Response) => {
   if (!adminDb || !c2bEnabled) return res.status(503).json({ ResultCode: 1, ResultDesc: "C2B confirmation is not configured." });
+  const suppliedToken = Buffer.from(String(req.params.token ?? ""));
+  const expectedToken = Buffer.from(c2bCallbackToken);
+  if (suppliedToken.length !== expectedToken.length || !timingSafeEqual(suppliedToken, expectedToken)) {
+    return res.status(403).json({ ResultCode: 1, ResultDesc: "Unauthorized callback." });
+  }
   const body = req.body ?? {};
   const transactionId = String(body.TransID ?? "").trim().toUpperCase();
   const shortcode = String(body.BusinessShortCode ?? "").trim();
