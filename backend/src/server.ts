@@ -305,7 +305,10 @@ app.post("/api/payments/requests/:id/receipt", requireUser, async (req: Authenti
   if (lookupError || !payment) return res.status(404).json({ error: "PAYMENT_NOT_FOUND" });
   if (payment.status === "succeeded") return res.json({ status: "succeeded", verified: true });
   if (!payment.merchant_shortcode) {
-    return res.status(409).json({ error: "MANUAL_VERIFICATION_ONLY", message: "Pochi payments require manual verification and cannot be automatically confirmed through C2B." });
+    const { error } = await adminDb.from("payment_requests").update({ customer_submitted_receipt: receipt })
+      .eq("id", payment.id).eq("status", "pending");
+    if (error) return res.status(409).json({ error: "RECEIPT_ALREADY_USED_OR_NOT_SAVED" });
+    return res.json({ status: "pending", verified: false, message: "Pochi receipt submitted. This payment requires merchant verification." });
   }
 
   const { data: callback, error: callbackError } = await adminDb.from("mpesa_c2b_transactions")
@@ -329,6 +332,42 @@ app.post("/api/payments/requests/:id/receipt", requireUser, async (req: Authenti
   if (updateError) return res.status(500).json({ error: "PAYMENT_UPDATE_FAILED" });
   await adminDb.from("mpesa_c2b_transactions").update({ matched_payment_request_id: payment.id }).eq("id", callback.id);
   return res.json({ status: "succeeded", verified: true });
+});
+
+app.get("/api/payments/requests/:id", requireUser, async (req: AuthenticatedRequest, res: Response) => {
+  if (!adminDb) return res.status(503).json({ error: "PAYMENTS_NOT_CONFIGURED" });
+  const { data, error } = await adminDb.from("payment_requests")
+    .select("id,merchant_id,amount_kes,description,status,customer_submitted_receipt,mpesa_receipt_number,created_at,completed_at")
+    .eq("id", req.params.id).eq("customer_user_id", req.userId).maybeSingle();
+  if (error) return res.status(500).json({ error: "PAYMENT_STATUS_LOOKUP_FAILED" });
+  if (!data) return res.status(404).json({ error: "PAYMENT_NOT_FOUND" });
+  return res.json({ payment: data, verified: data.status === "succeeded" });
+});
+
+app.post("/api/merchant/payments/:id/verify-pochi", requireUser, async (req: AuthenticatedRequest, res: Response) => {
+  if (!adminDb) return res.status(503).json({ error: "PAYMENTS_NOT_CONFIGURED" });
+  const { data: payment, error } = await adminDb.from("payment_requests")
+    .select("id,merchant_id,status,customer_submitted_receipt")
+    .eq("id", req.params.id).maybeSingle();
+  if (error || !payment) return res.status(404).json({ error: "PAYMENT_NOT_FOUND" });
+  if (payment.status !== "pending" || !payment.customer_submitted_receipt) {
+    return res.status(409).json({ error: "PAYMENT_NOT_READY_FOR_REVIEW" });
+  }
+  const { data: merchant } = await adminDb.from("merchants")
+    .select("id,owner_user_id,collection_type")
+    .eq("id", payment.merchant_id).maybeSingle();
+  if (!merchant || merchant.owner_user_id !== req.userId || merchant.collection_type !== "pochi") {
+    return res.status(403).json({ error: "MERCHANT_ACCESS_DENIED" });
+  }
+  const { error: updateError } = await adminDb.from("payment_requests").update({
+    status: "succeeded",
+    mpesa_receipt_number: payment.customer_submitted_receipt,
+    result_code: "MANUAL_MERCHANT_VERIFICATION",
+    result_description: "Pochi payment manually verified by merchant",
+    completed_at: new Date().toISOString()
+  }).eq("id", payment.id).eq("status", "pending");
+  if (updateError) return res.status(500).json({ error: "PAYMENT_VERIFICATION_FAILED" });
+  return res.json({ status: "succeeded", verified: true, verificationMethod: "merchant_manual" });
 });
 
 // Safaricom C2B v2 confirmation callback. This endpoint accepts only callbacks
