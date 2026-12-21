@@ -219,6 +219,7 @@ private fun AppHome(email: String, token: String, refreshToken: String,
                     onSessionRefreshed: (String, String) -> Unit, onSignOut: () -> Unit) {
     var profile by remember { mutableStateOf<JSONObject?>(null) }
     var merchants by remember { mutableStateOf<JSONArray?>(null) }
+    var merchantPayments by remember { mutableStateOf<JSONArray?>(null) }
     var availableMerchants by remember { mutableStateOf<JSONArray?>(null) }
     var selectedMerchantId by remember { mutableStateOf("") }
     var selectedMerchantName by remember { mutableStateOf("Choose an approved merchant") }
@@ -247,6 +248,10 @@ private fun AppHome(email: String, token: String, refreshToken: String,
             try {
                 val p = authenticatedRequest("/api/me", token = token, refreshToken = refreshToken, onSessionRefreshed = onSessionRefreshed).optJSONObject("profile")
                 val m = authenticatedRequest("/api/merchants/mine", token = token, refreshToken = refreshToken, onSessionRefreshed = onSessionRefreshed).optJSONArray("merchants")
+                val hasApprovedMerchant = m != null && (0 until m.length()).any { m.optJSONObject(it)?.optString("status") == "approved" }
+                val merchantActivity = if (hasApprovedMerchant) {
+                    authenticatedRequest("/api/merchant/payments", token = token, refreshToken = refreshToken, onSessionRefreshed = onSessionRefreshed).optJSONArray("payments")
+                } else JSONArray()
                 val available = authenticatedRequest("/api/merchants/available", token = token, refreshToken = refreshToken, onSessionRefreshed = onSessionRefreshed).optJSONArray("merchants")
                 var overview: JSONObject? = null
                 var queue: JSONArray? = null
@@ -254,7 +259,7 @@ private fun AppHome(email: String, token: String, refreshToken: String,
                     overview = authenticatedRequest("/api/admin/overview", token = token, refreshToken = refreshToken, onSessionRefreshed = onSessionRefreshed)
                     queue = authenticatedRequest("/api/admin/merchants", token = token, refreshToken = refreshToken, onSessionRefreshed = onSessionRefreshed).optJSONArray("merchants")
                 }
-                main.post { profile = p; merchants = m; availableMerchants = available; adminOverview = overview; adminQueue = queue; status = "Account information loaded."; busy = false }
+                main.post { profile = p; merchants = m; merchantPayments = merchantActivity; availableMerchants = available; adminOverview = overview; adminQueue = queue; status = "Account information loaded."; busy = false }
             } catch (e: Exception) { main.post { status = e.message ?: "Could not load account."; busy = false } }
         }
     }
@@ -266,6 +271,61 @@ private fun AppHome(email: String, token: String, refreshToken: String,
         Spacer(Modifier.height(16.dp))
         Divider()
         Spacer(Modifier.height(18.dp))
+        val approvedOwned = merchants?.let { arr ->
+            (0 until arr.length()).map { arr.getJSONObject(it) }.filter { it.optString("status") == "approved" }
+        } ?: emptyList()
+        if (approvedOwned.isNotEmpty()) {
+            Text("Merchant dashboard", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            Text("Your approved business account${if (approvedOwned.size > 1) "s" else ""}")
+            approvedOwned.forEach { owned ->
+                val merchantId = owned.optString("id")
+                val activity = merchantPayments
+                val rows = activity?.let { arr ->
+                    (0 until arr.length()).map { arr.getJSONObject(it) }.filter { it.optString("merchant_id") == merchantId }
+                } ?: emptyList()
+                val completed = rows.filter { it.optString("status") == "succeeded" }
+                val totalReceived = completed.sumOf { it.optDouble("amount_kes", 0.0) }
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(owned.optString("business_name"), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                        Text("Status: APPROVED", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
+                        Text("Collection method: ${owned.optString("collection_type").uppercase()}")
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Column {
+                                Text("Successful payments", style = MaterialTheme.typography.bodySmall)
+                                Text(completed.size.toString(), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                            }
+                            Column {
+                                Text("Confirmed total", style = MaterialTheme.typography.bodySmall)
+                                Text("KES ${"%.2f".format(totalReceived)}", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                        Divider()
+                        Text("Recent payment activity", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        if (rows.isEmpty()) {
+                            Text("No payment requests have been recorded for this business yet.")
+                        } else {
+                            rows.take(10).forEach { payment ->
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text("KES ${"%.2f".format(payment.optDouble("amount_kes", 0.0))} • ${payment.optString("status").replaceFirstChar { it.uppercase() }}", fontWeight = FontWeight.SemiBold)
+                                    Text(payment.optString("description"), style = MaterialTheme.typography.bodySmall)
+                                    val receipt = payment.optString("mpesa_receipt_number").ifBlank { payment.optString("customer_submitted_receipt") }
+                                    if (receipt.isNotBlank()) Text("Receipt: $receipt", style = MaterialTheme.typography.bodySmall)
+                                    val phoneDigits = payment.optString("customer_phone").filter { it.isDigit() }
+                                    if (phoneDigits.isNotBlank()) Text("Customer: ••••${phoneDigits.takeLast(4)}", style = MaterialTheme.typography.bodySmall)
+                                }
+                                Divider()
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+            OutlinedButton(enabled = !busy, onClick = { load() }, modifier = Modifier.fillMaxWidth()) {
+                Text(if (busy) "Refreshing..." else "Refresh merchant dashboard")
+            }
+            Spacer(Modifier.height(12.dp))
+        }
         Text("Pay a merchant", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
         Text("Choose an approved merchant and pay directly to their registered M-Pesa destination.")
         Box {
