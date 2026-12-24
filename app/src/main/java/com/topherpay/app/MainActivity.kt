@@ -210,7 +210,7 @@ private fun AuthScreen(onSignedIn: (String, String, String) -> Unit) {
         }
         Text(message, color = MaterialTheme.colorScheme.primary)
         Spacer(Modifier.height(12.dp))
-        Text("Merchant registration requires approval. Live M-Pesa collection is not enabled in this build.", style = MaterialTheme.typography.bodySmall)
+        Text("Merchant registration requires approval. STK Push requires valid Daraja credentials and Safaricom authorisation on the backend.", style = MaterialTheme.typography.bodySmall)
     }
 }
 
