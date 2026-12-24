@@ -160,7 +160,8 @@ app.get("/health", (_req: Request, res: Response) => {
     status: "ok",
     supabaseConfigured: Boolean(supabase),
     adminConfigured: Boolean(adminDb),
-    paymentsEnabled: false
+    stkPushConfigured: isStkPushConfigured(),
+    paymentsEnabled: isStkPushConfigured()
   });
 });
 
@@ -231,6 +232,17 @@ const darajaBaseUrl = darajaEnvironment === "production"
   ? "https://api.safaricom.co.ke"
   : "https://sandbox.safaricom.co.ke";
 const darajaCallbackToken = process.env.DARAJA_CALLBACK_TOKEN ?? "";
+
+function isStkPushConfigured(): boolean {
+  return stkEnabled && Boolean(
+    adminDb &&
+    process.env.DARAJA_CONSUMER_KEY &&
+    process.env.DARAJA_CONSUMER_SECRET &&
+    process.env.DARAJA_SHORTCODE &&
+    process.env.DARAJA_PASSKEY &&
+    darajaCallbackToken.length >= 32
+  );
+}
 
 function darajaTimestamp(): string {
   const parts = new Intl.DateTimeFormat("en-GB", {
@@ -420,7 +432,7 @@ app.get("/api/admin/overview", requireUser, requireAdmin, async (_req: Authentic
     adminDb!.from("payment_requests").select("id", { count: "exact", head: true })
   ]);
   if (users.error || merchants.error || requests.error) return res.status(500).json({ error: "DASHBOARD_LOAD_FAILED" });
-  return res.json({ users: users.count ?? 0, merchants: merchants.count ?? 0, paymentRequests: requests.count ?? 0, paymentsEnabled: c2bEnabled });
+  return res.json({ users: users.count ?? 0, merchants: merchants.count ?? 0, paymentRequests: requests.count ?? 0, paymentsEnabled: isStkPushConfigured() });
 });
 
 app.get("/api/admin/merchants", requireUser, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
@@ -456,7 +468,7 @@ app.get("/api/admin/payment-requests", requireUser, requireAdmin, async (_req: A
     .select("id,merchant_id,customer_phone,amount_kes,description,status,requested_at,completed_at")
     .order("created_at", { ascending: false }).limit(200);
   if (error) return res.status(500).json({ error: "PAYMENT_REQUESTS_LOOKUP_FAILED" });
-  return res.json({ paymentRequests: data, paymentsEnabled: false });
+  return res.json({ paymentRequests: data, paymentsEnabled: isStkPushConfigured() });
 });
 
 // Manual payment requests: customers pay the merchant directly using the
